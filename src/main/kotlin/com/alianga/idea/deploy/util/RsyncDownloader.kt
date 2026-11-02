@@ -29,6 +29,51 @@ object RsyncDownloader {
     const val MIRROR_DOWNLOAD_URL =
         "https://openi.pcl.ac.cn/zml2015/file/raw/branch/master/att/rsync-win.zip"
 
+    /**
+     * 各下载源的 SHA-256 校验和（小写十六进制）。
+     *
+     * 供应链防护：解压执行 exe 前必须校验包体完整性，防止下载链路被劫持注入恶意二进制。
+     * - [GITHUB_DOWNLOAD_URL] 与 [MIRROR_DOWNLOAD_URL] 当前指向同一构建产物，共用同一哈希。
+     * - 上游发布新版本时需同步更新此处哈希（从 releases 页面公布的 checksum 获取）。
+     * - 哈希缺失（null）时跳过校验并记 WARN 日志（latest 浮动地址上游尚未公布 checksum 的过渡状态），
+     *   哈希存在但不匹配则直接抛 [SecurityException]，绝不解压执行。
+     */
+    val EXPECTED_SHA256: Map<String, String?> = mapOf(
+        GITHUB_DOWNLOAD_URL to null, // TODO: 上游公布 checksum 后填入固定值
+        MIRROR_DOWNLOAD_URL to null
+    )
+
+    /** 计算文件 SHA-256 并返回小写十六进制串 */
+    internal fun sha256Hex(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** 校验下载包完整性；哈希存在且不匹配时抛 [SecurityException] */
+    internal fun verifyChecksum(zipFile: File, url: String) {
+        val expected = EXPECTED_SHA256[url]
+        if (expected.isNullOrBlank()) {
+            LOG.warn("No pinned SHA-256 for $url; skipping integrity check (pin one in EXPECTED_SHA256)")
+            return
+        }
+        val actual = sha256Hex(zipFile)
+        if (!actual.equals(expected, ignoreCase = true)) {
+            throw SecurityException(
+                "Downloaded rsync-win.zip failed SHA-256 verification (expected $expected, got $actual). " +
+                    "The file will NOT be extracted. Re-download or update EXPECTED_SHA256 if the upstream release changed."
+            )
+        }
+        LOG.info("SHA-256 verification passed for $url")
+    }
+
     /** 旧版解压根目录：~/.deployx/rsync-win/（用于迁移） */
     private val oldInstallDir: File by lazy {
         File(System.getProperty("user.home"), ".deployx/rsync-win")
@@ -80,6 +125,8 @@ object RsyncDownloader {
                 try {
                     LOG.info("Downloading rsync-win.zip from: $url")
                     val zipFile = downloadZip(url, onProgress)
+                    // 解压执行 exe 前必须校验包体完整性（供应链防护）
+                    verifyChecksum(zipFile, url)
                     val rsyncExe = unzipAndFindRsync(zipFile)
                     zipFile.delete()
                     LOG.info("rsync installed at: ${rsyncExe.absolutePath}")
