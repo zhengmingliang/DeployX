@@ -258,8 +258,10 @@ object ConfigExporter {
                 imported
             }
 
-            // 如果密钥文件中包含该服务器的密钥，更新 keyFile 路径指向本地
-            val localKeyPath = keyPathMap[server.id]
+            // 如果密钥文件中包含该服务器的密钥，更新 keyFile 路径指向本地。
+            // 注意：keyPathMap 以导出文件中的原始 ID 为键，而非覆盖模式下 server.id 已被
+            // 重命名为 "<id>_imported"，必须用 imported.id（原始 ID）查找，否则密钥绑定丢失。
+            val localKeyPath = keyPathMap[imported.id]
             if (localKeyPath != null && server.authType == ServerConfig.AuthType.KEY) {
                 server = server.copy(keyFile = localKeyPath)
             } else if (server.authType == ServerConfig.AuthType.KEY && server.keyFile.isNotBlank() && localKeyPath == null) {
