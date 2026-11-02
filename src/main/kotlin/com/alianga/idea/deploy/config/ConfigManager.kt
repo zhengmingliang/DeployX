@@ -40,13 +40,13 @@ class ConfigManager {
         private val HISTORY_FILE = File(CONFIG_DIR, "history.json")
         private val ROLLBACK_HISTORY_FILE = File(CONFIG_DIR, "rollback_history.json")
         private val SCRIPTS_FILE = File(CONFIG_DIR, "scripts.json")
-        /** 加密的密码备份文件（Base64 编码的 AES 加密数据） */
+        /** 加密的密码备份文件（已废弃：仅用于向 PasswordSafe 单向迁移，迁移后立即删除） */
         private val PASSWORD_BACKUP_FILE = File(CONFIG_DIR, ".passwords.dat")
 
         /** PasswordSafe 服务名，用于区分不同凭据 */
         private const val PASSWORD_SERVICE_NAME = "DeployX.Server.password"
 
-        /** 加密密钥派生盐（插件专属固定值） */
+        /** 加密密钥派生盐（用于废弃文件的单向兼容解密迁移） */
         private val ENCRYPTION_SALT = "DeployX-Plugin-Secret-Key-2024".toByteArray()
 
         private val GSON: Gson = com.alianga.idea.deploy.model.NullSafeModels.builder()
@@ -96,7 +96,7 @@ class ConfigManager {
             }
         }
 
-        /** 从加密备份文件加载所有密码 */
+        /** 从旧版加密备份文件加载密码（仅用于单向迁移） */
         private fun loadPasswordBackup(): Map<String, String> {
             return try {
                 if (!PASSWORD_BACKUP_FILE.exists()) {
@@ -111,19 +111,8 @@ class ConfigManager {
                     }
                 }
             } catch (e: Exception) {
-                LOG.warn("Failed to load password backup", e)
+                LOG.warn("Failed to load legacy password backup", e)
                 emptyMap()
-            }
-        }
-
-        /** 保存所有密码到加密备份文件 */
-        private fun savePasswordBackup(passwords: Map<String, String>) {
-            try {
-                val json = GSON.toJson(passwords)
-                val encrypted = encrypt(json)
-                PASSWORD_BACKUP_FILE.writeText(encrypted)
-            } catch (e: Exception) {
-                LOG.error("Failed to save password backup", e)
             }
         }
     }
@@ -133,6 +122,29 @@ class ConfigManager {
 
     init {
         ensureConfigDir()
+        migrateLegacyPasswordBackup()
+    }
+
+    /**
+     * 单向兼容迁移：若存在旧版 .passwords.dat 文件，将其中的密码导入 PasswordSafe 后彻底删除该文件。
+     */
+    private fun migrateLegacyPasswordBackup() {
+        if (!PASSWORD_BACKUP_FILE.exists()) return
+        try {
+            val backups = loadPasswordBackup()
+            if (backups.isNotEmpty()) {
+                LOG.info("Migrating ${backups.size} legacy passwords from .passwords.dat to PasswordSafe...")
+                backups.forEach { (serverId, pwd) ->
+                    savePasswordToKeychain(serverId, pwd)
+                    passwordCache[serverId] = pwd
+                }
+            }
+            if (PASSWORD_BACKUP_FILE.delete()) {
+                LOG.info("Legacy insecure .passwords.dat deleted successfully")
+            }
+        } catch (e: Exception) {
+            LOG.warn("Failed to migrate legacy password backup", e)
+        }
     }
 
     /**
@@ -158,15 +170,13 @@ class ConfigManager {
      * 获取 PasswordSafe 实例（通过 Application Service）
      */
     private val passwordSafe: PasswordSafe?
-        get() = ApplicationManager.getApplication().getService(PasswordSafe::class.java)
-
+        get() = runCatching { ApplicationManager.getApplication()?.getService(PasswordSafe::class.java) }.getOrNull()
 
     /**
-     * 从 PasswordSafe + 加密备份文件加载服务器密码
-     * 双层存储策略：
+     * 从 PasswordSafe 加载服务器密码
+     * 策略：
      * 1. 优先从内存缓存加载
-     * 2. 然后尝试从系统密钥链 (PasswordSafe) 加载
-     * 3. 最后从加密本地备份文件加载
+     * 2. 然后从系统凭据库 (PasswordSafe) 加载
      */
     fun loadPassword(serverId: String): String? {
         // 1. 优先从内存缓存加载
@@ -187,21 +197,6 @@ class ConfigManager {
             }
         } catch (e: Exception) {
             LOG.warn("Failed to load password from PasswordSafe for server $serverId", e)
-        }
-
-        // 3. 如果系统密钥链加载失败，尝试从加密备份文件加载
-        if (password == null) {
-            try {
-                val backups = loadPasswordBackup()
-                password = backups[serverId]
-                if (password != null) {
-                    LOG.info("Loaded password for server $serverId from encrypted backup file")
-                    // 重新保存到 PasswordSafe，尝试恢复系统密钥链存储
-                    savePasswordToKeychain(serverId, password)
-                }
-            } catch (e: Exception) {
-                LOG.warn("Failed to load password from backup for server $serverId", e)
-            }
         }
 
         // 缓存到内存
@@ -226,37 +221,22 @@ class ConfigManager {
     }
 
     /**
-     * 保存服务器密码（双层存储策略）
+     * 保存服务器密码：
      * 1. 保存到系统密钥链 (PasswordSafe)
-     * 2. 保存到加密本地备份文件
-     * 3. 缓存到内存
+     * 2. 更新内存缓存
+     * （不向磁盘写弱加密的 .passwords.dat，确保凭据安全）
      */
     fun savePassword(serverId: String, password: String) {
-        // 1. 保存到系统密钥链
         savePasswordToKeychain(serverId, password)
-
-        // 2. 更新内存缓存
         passwordCache[serverId] = password
-
-        // 3. 更新加密备份文件
-        try {
-            val backups = loadPasswordBackup().toMutableMap()
-            backups[serverId] = password
-            savePasswordBackup(backups)
-            LOG.debug("Password backup updated for server $serverId")
-        } catch (e: Exception) {
-            LOG.error("Failed to update password backup for server $serverId", e)
-        }
     }
 
     /**
-     * 删除服务器密码（删除服务器时调用，清理所有存储层）
+     * 删除服务器密码（删除服务器时调用）
      * 1. 从系统密钥链删除
-     * 2. 从加密备份文件删除
-     * 3. 从内存缓存删除
+     * 2. 从内存缓存删除
      */
     fun removePassword(serverId: String) {
-        // 1. 从系统密钥链删除
         try {
             val ps = passwordSafe
             if (ps != null) {
@@ -266,19 +246,8 @@ class ConfigManager {
             LOG.warn("Failed to remove password from PasswordSafe for server $serverId", e)
         }
 
-        // 2. 从加密备份文件删除
-        try {
-            val backups = loadPasswordBackup().toMutableMap()
-            if (backups.remove(serverId) != null) {
-                savePasswordBackup(backups)
-            }
-        } catch (e: Exception) {
-            LOG.warn("Failed to remove password from backup for server $serverId", e)
-        }
-
-        // 3. 从内存缓存删除
         passwordCache.remove(serverId)
-        LOG.debug("Password removed from all storage layers for server $serverId")
+        LOG.debug("Password removed from PasswordSafe and cache for server $serverId")
     }
 
     // ==================== 服务器配置 ====================
