@@ -881,11 +881,12 @@ class RsyncWrapper {
             return AuthContext(emptyList(), emptyMap())
         }
 
-        // 优先使用 sshpass（实时检测，避免依赖过期的缓存标志）
+        // 优先使用 sshpass（实时检测，避免依赖过期的缓存标志）。
+        // 用 -e + SSHPASS 环境变量传密码，避免密码出现在进程命令行（ps aux 可见）
         if (RsyncWrapper.isSshpassAvailable()) {
             return AuthContext(
-                commandPrefix = listOf("sshpass", "-p", serverConfig.password),
-                environment = emptyMap()
+                commandPrefix = listOf("sshpass", "-e"),
+                environment = mapOf("SSHPASS" to serverConfig.password)
             )
         }
 
@@ -987,17 +988,21 @@ class RsyncWrapper {
      *   ssh 的 posix_spawnp 能正确解析并执行 `C:\...\askpass.cmd`，密码被成功读取）。
      */
     private fun buildAskpassContext(password: String): AuthContext {
+        val isWin = isWindows()
+        // 密码文件与 askpass 脚本创建后立即收紧为仅所有者可读写（0600），
+        // 避免 createTempFile 默认 0644 让同机其他用户在传输期间读到明文密码。
         val pwFile = File.createTempFile("deployx_askpass_pw_", ".tmp").apply {
             deleteOnExit()
+            restrictToOwner(this, isWin)
             // 不写入换行符，保证 @type / cat 输出的密码与原始密码逐字节一致
             writeBytes(password.toByteArray(StandardCharsets.UTF_8))
         }
-        val isWin = isWindows()
         // Windows 用 .cmd（posix_spawnp 能执行，内容用 Windows 路径）；
         // 其他平台用 .sh（execl 支持 shebang）。
         val helperExt = if (isWin) ".cmd" else ".sh"
         val helper = File.createTempFile("deployx_askpass_", helperExt).apply {
             deleteOnExit()
+            restrictToOwner(this, isWin)
             if (isWin) {
                 // @type 输出文件原始字节，无额外字符；\r\n 为 cmd 脚本标准换行
                 writeText("@type \"${pwFile.absolutePath}\"\r\n")
@@ -1022,6 +1027,23 @@ class RsyncWrapper {
                 runCatching { helper.delete() }
             }
         )
+    }
+
+    /**
+     * 将临时文件权限收紧为仅所有者可读写（POSIX 0600）。
+     * Windows（NTFS）没有 POSIX 权限模型，跳过（createTempFile 在 Windows 上默认仅当前用户可见）。
+     */
+    private fun restrictToOwner(file: File, isWindows: Boolean) {
+        if (isWindows) return
+        runCatching {
+            java.nio.file.Files.setPosixFilePermissions(
+                file.toPath(),
+                setOf(
+                    java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                    java.nio.file.attribute.PosixFilePermission.OWNER_WRITE
+                )
+            )
+        }
     }
 
     /**
