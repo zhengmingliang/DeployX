@@ -1,5 +1,40 @@
 # DeployX Changelog
 
+## [1.1.1] - 2026-11-02
+
+> 安全加固与稳定性专项：全面代码审查后的 16 项整改（P0×6 / P1×6 / P2×4），另含 GitHub Actions 自动发布工作流。
+
+### 🔐 安全加固
+- **密码存储收拢至 PasswordSafe**：移除弱加密的本地备份文件 `~/.deploy-x/.passwords.dat`（原为 AES/ECB + 可预测密钥 + 默认 0644 权限，存在被同机用户解密的风险）。密码生命周期统一由 IntelliJ 官方 PasswordSafe 凭据库管理；启动时自动把旧版 `.passwords.dat` 中的密码单向迁移至 PasswordSafe 后**立即删除该文件**
+- **rsync 密码认证泄露修复**：`sshpass` 从命令行参数（`ps aux` 可见明文）改为 `SSHPASS` 环境变量（`-e`）传递；SSH_ASKPASS 回退路径的密码临时文件与辅助脚本创建后立即收紧为 POSIX 0600（写入密码前生效）
+- **rsync-win.zip 供应链防护**：Windows 一键安装 rsync 时，下载包解压执行前新增 SHA-256 完整性校验（`EXPECTED_SHA256` 按下载源 pin，不匹配抛 `SecurityException` 拒绝执行；上游公布官方 checksum 前暂为跳过 + 告警）
+
+### 🐛 严重缺陷修复（P0）
+- **终止任务不再崩溃**：任务被终止（终止按钮 / IDEA 进程取消）或任务体异常时，后台结果为 null 曾被 `result as T` 强转非空导致 EDT 抛 `TypeCastException`；回调签名改为可空 `T?`，全部 13 处调用点空安全处理
+- **备份清理不再误删最新备份**：`pruneOldBackups` 原假设 `find` 输出按时间倒序（实际取决于文件系统 inode 顺序），直接 `drop(keep)` 会随机误删包括最新在内的备份；现按真实 mtime 显式倒序后再清理，解析失败（如 BusyBox find）宁可不删
+- **zip 部署可正常回滚**：回滚解压命令原来硬编码 `tar -xzf`，zip 备份 100% 失败；现按备份扩展名分流（`.zip`→`unzip -o`、`.tar.gz/.tgz/.tar.bz2/.tar.xz/.tar`→对应 `tar -x*f`），备份内容列表同样分流（`unzip -l` / `tar -t`）
+- **单文件部署可正常回滚**：单文件部署的 `targetPath` 是文件路径，直接作为 `tar -C` 参数报 "Not a directory"；现自动取父目录作为解压目标
+- **远程文件树取消后可重试**：目录列表被取消时节点停留在 `loaded=true` + 加载占位符残留，重新展开永不加载；现取消路径完整复位节点状态
+
+### ⚡ 性能优化（P1）
+- **备份预检批量探测**：备份前的远程存在性检查从逐文件 `test -e`（O(N) 次 SSH 往返，广域网 100 文件约 20 秒）合并为单条复合 Shell 命令（O(1) 次往返）
+- **SFTP 上传目录缓存**：会话级 `knownDirs` 缓存已确认的远程目录，整路径命中直接跳过、命中层级跳过，深层多文件上传从 O(文件数×深度) 次协议往返降为 O(实际目录数×深度)
+- **远程浏览器断线自动重连**：`withRetry` 原只捕获 `IOException`，JSch 协议异常（`SftpException`/`JSchException`）直接穿透导致重连失效；现统一捕获并重连，用户取消信号原样上抛
+
+### 🛠 架构与维护性（P1/P2）
+- **Action 无状态化**：`AbstractDeployAction` 的 `hiddenServerCount`/`selectedPaths` 实例字段（IDE 进程级单例，多窗口并发触发会互相覆盖）改为不可变 `ActionContext` 沿调用链传递
+- **配置导入密钥绑定修复**：非覆盖导入时服务器 ID 重命名为 `<id>_imported`，但密钥路径映射以原始 ID 为键；原用重命名后的 ID 查找导致密钥绑定丢失并误报缺失，现按原始 ID 查找
+- **UI 间距令牌统一**：新增 `DeployXSpacing`（`subIndent`/`cmdIndent`/`strut`/`strutMedium`，全部 `JBUI.scale` 缩放），替换操作面板、服务器选择对话框、历史工具栏中 12/22/28px 等魔数缩进与未缩放 strut，高分屏不再挤压
+- **右键菜单收拢**：项目视图 / 编辑器右键菜单顶层原平铺 10 个 Action 且与二级菜单完全重复；现仅保留「部署」在顶层，其余 9 个动作收拢进 DeployX 二级菜单（同时挂载编辑器右键），快捷键全部不变
+- **构建脚本去个人化**：硬编码的 `/home/zml/...` IDE 路径改为自动探测链（`IDEA_HOME` 环境变量 → `ideaHome` 属性 → 常见 Toolbox 安装位置取最新）；`gradle.properties` 清理过期死配置
+
+### 🚀 工程化
+- **GitHub Actions 自动发布**：推送 tag 自动构建并发布到 JetBrains Marketplace；CI 无本地 IDE 时回退 `compile-libs` + 官方 SDK 下载
+- **Marketplace 发布修复**：changeNotes 超出 64KB TEXT 限制导致的 500 错误，构建脚本自动截取最近 2 个版本；发布 Token 支持环境变量 / gradle.properties / `~/.gradle/gradle.properties` 三级回退
+
+### ✅ 测试
+- 新增 8 个测试文件、30+ 用例：`PasswordSecurityTest`（不再生成弱加密文件）、`CancelableTaskCallbackTest`（取消/异常/正常三态回调）、`BackupPruneTest`（乱序保留最新、解析失败放弃、批量探测注入防护）、`RollbackCommandsTest` 扩充（zip/tar 分流、单文件父目录）、`RsyncAuthSecurityTest`（0600 权限）、`SftpDirCacheTest`（缓存命中契约）、`ImportKeyBindingTest`（重命名后密钥绑定）、`RsyncChecksumTest`（SHA-256 标准向量 / 匹配 / 不匹配 / 跳过）；全量测试通过
+
 ## [1.1.0] - 2026-10-13
 
 > UI 全面优化，依据《DeployX-UI优化实施方案》《交互原型 · 全流程》《设计规范 · 令牌与组件》《现状问题标注》。逐项映射见 `docs/1.1.0-UI优化变更说明.md`。

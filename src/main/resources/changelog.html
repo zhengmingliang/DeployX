@@ -1,5 +1,25 @@
 <!--LANG:EN-->
 <h2> Changelog</h2>
+<h3>v1.1.1 - Security Hardening &amp; Stability</h3>
+<ul>
+    <li><b>🔐 Password storage unified on PasswordSafe:</b> the weakly-encrypted local backup file <code>~/.deploy-x/.passwords.dat</code> (AES/ECB with a predictable key, world-readable) has been removed. Passwords live exclusively in the IntelliJ PasswordSafe credential store; on startup, entries from an existing legacy file are migrated one-way into PasswordSafe and the file is then deleted</li>
+    <li><b>🔐 rsync password no longer leaks:</b> sshpass now receives the password via the SSHPASS environment variable (<code>-e</code>) instead of the command line (previously visible in <code>ps aux</code>); SSH_ASKPASS temp password/helper files are chmod 0600 immediately after creation, before the secret is written</li>
+    <li><b>🔐 rsync-win.zip integrity check:</b> the Windows one-click rsync installer now verifies the downloaded archive's SHA-256 before extraction; a mismatch throws SecurityException and the binary is never executed</li>
+    <li><b>🐛 Aborting a task no longer crashes the UI:</b> a cancelled/failed task returned null which was force-cast to a non-null result on the EDT (TypeCastException); callbacks are now nullable and all 13 call sites handle it safely</li>
+    <li><b>🐛 Backup pruning no longer deletes the newest backups:</b> find(1) output order was wrongly assumed to be newest-first; candidates are now explicitly sorted by modification time before keeping the newest N, and unparseable output aborts pruning instead of guessing</li>
+    <li><b>🐛 Zip deployments can roll back:</b> rollback hardcoded <code>tar -xzf</code>; commands now dispatch by archive extension (.zip → unzip -o, .tar.gz/.tgz/.tar.bz2/.tar.xz/.tar → tar -x*f), and backup listings use unzip -l / tar -t accordingly</li>
+    <li><b>🐛 Single-file deployments can roll back:</b> a file target (e.g. /opt/app/conf/app.properties) is no longer passed to tar -C; the parent directory is used as the extraction target</li>
+    <li><b>⚡ Batched backup pre-check:</b> per-file remote <code>test -e</code> probes (O(N) SSH round-trips, ~20 s for 100 files on WAN) are merged into a single composite shell command</li>
+    <li><b>⚡ SFTP upload directory cache:</b> confirmed remote directories are remembered per session, eliminating O(files × depth) cd round-trips on deep trees</li>
+    <li><b>⚡ Remote browser auto-reconnect:</b> the retry wrapper now also catches JSch protocol exceptions (SftpException/JSchException), so network blips trigger the reconnect path again</li>
+    <li><b>🛠 Stateless actions:</b> AbstractDeployAction no longer keeps per-invocation state in singleton fields (concurrent multi-window triggers could clobber it); an immutable ActionContext is threaded through</li>
+    <li><b>🛠 Config import key binding fixed:</b> in non-overwrite mode the renamed server (&lt;id&gt;_imported) now still finds its decrypted key file via the original id</li>
+    <li><b>🛠 Remote tree retry after cancel:</b> a cancelled directory listing resets the node's loading state, so re-expanding retries instead of being stuck forever</li>
+    <li><b>🎨 Unified spacing tokens:</b> new DeployXSpacing scale (JBUI-scaled) replaces ad-hoc 12/22/28 px indents and unscaled struts - consistent look on HiDPI</li>
+    <li><b>🎨 Tidier context menu:</b> the project/editor context menus keep only Deploy at top level; all other actions live in the DeployX submenu (shortcuts unchanged)</li>
+    <li><b>🛠 Portable build:</b> the hardcoded personal IDE path is replaced by auto-detection (IDEA_HOME env → ideaHome property → well-known Toolbox locations), falling back to the official SDK</li>
+    <li><b>✅ 30+ new unit tests</b> covering password storage, cancel callbacks, backup pruning/ordering, rollback dispatch, askpass permissions, SFTP caching, key binding and checksum verification</li>
+</ul>
 <h3>v1.1.0 - UI Overhaul</h3>
 <ul>
     <li>Round 2: own tab row (Operations tab never hides); Settings opens in one click</li>
@@ -196,6 +216,26 @@
 
 <!--LANG:ZH-->
 <h2> 更新日志</h2>
+<h3>v1.1.1 - 安全加固与稳定性专项</h3>
+<ul>
+    <li><b>🔐 密码存储收拢至 PasswordSafe：</b>移除弱加密本地备份文件 <code>~/.deploy-x/.passwords.dat</code>（AES/ECB + 可预测密钥 + 0644 权限）。密码统一由 IntelliJ 官方凭据库管理；启动时自动把旧文件中的密码单向迁移后立即删除</li>
+    <li><b>🔐 rsync 密码不再泄露：</b>sshpass 改用 SSHPASS 环境变量传密码（原命令行参数在 <code>ps aux</code> 可见明文）；SSH_ASKPASS 临时密码/脚本文件创建后立即收紧为 0600（写入密码前生效）</li>
+    <li><b>🔐 rsync-win.zip 完整性校验：</b>Windows 一键安装 rsync 时，解压执行前校验下载包 SHA-256，不匹配抛 SecurityException 拒绝执行</li>
+    <li><b>🐛 终止任务不再崩溃：</b>任务被终止/异常时结果为 null 曾被强转非空导致 UI 线程抛 TypeCastException；回调改为可空参数，13 处调用点空安全处理</li>
+    <li><b>🐛 备份清理不再误删最新备份：</b>原实现错误假设 find 输出按时间倒序；现按真实修改时间显式排序后再保留最新 N 份，解析失败宁可不删</li>
+    <li><b>🐛 zip 部署可正常回滚：</b>回滚解压命令按备份扩展名分流（.zip→unzip -o、.tar.gz/.tgz/.tar.bz2/.tar.xz/.tar→tar -x*f），备份内容列表同样分流</li>
+    <li><b>🐛 单文件部署可正常回滚：</b>文件目标不再直接作为 tar -C 参数，自动取父目录作为解压目标</li>
+    <li><b>⚡ 备份预检批量探测：</b>逐文件远程 test -e（O(N) 次 SSH 往返，广域网 100 文件约 20 秒）合并为单条复合命令</li>
+    <li><b>⚡ SFTP 上传目录缓存：</b>会话级记录已确认的远程目录，深层多文件上传消除 O(文件数×深度) 次协议往返</li>
+    <li><b>⚡ 远程浏览器断线自动重连：</b>重试包装器补齐 JSch 协议异常（SftpException/JSchException）捕获，网络波动重新触发重连</li>
+    <li><b>🛠 Action 无状态化：</b>AbstractDeployAction 不再在单例字段中保存每次触发的状态（多窗口并发会互相覆盖）；改为不可变 ActionContext 沿调用链传递</li>
+    <li><b>🛠 配置导入密钥绑定修复：</b>非覆盖导入时重命名后的服务器（&lt;id&gt;_imported）仍能按原始 ID 找到解密后的密钥文件</li>
+    <li><b>🛠 远程文件树取消后可重试：</b>目录列表被取消时复位节点加载状态，重新展开即可重试</li>
+    <li><b>🎨 UI 间距令牌统一：</b>新增 DeployXSpacing 缩放间距表，替换 12/22/28px 等魔数缩进与未缩放 strut，高分屏观感一致</li>
+    <li><b>🎨 右键菜单收拢：</b>项目/编辑器右键顶层仅保留「部署」，其余动作收进 DeployX 二级菜单（快捷键不变）</li>
+    <li><b>🛠 构建脚本去个人化：</b>硬编码个人 IDE 路径改为自动探测（IDEA_HOME 环境变量 → ideaHome 属性 → 常见 Toolbox 位置），回退官方 SDK 下载</li>
+    <li><b>✅ 新增 30+ 单元测试</b>：覆盖密码存储、取消回调、备份清理排序、回滚命令分流、askpass 权限、SFTP 缓存、密钥绑定与校验和验证</li>
+</ul>
 <h3>v1.1.0 - UI 全面优化</h3>
 <ul>
     <li>第二轮：自建页签行（「操作」不再隐藏）；设置一次点开</li>
