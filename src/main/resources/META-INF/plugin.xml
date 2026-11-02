@@ -115,7 +115,8 @@
     <!--                         ACTIONS                               -->
     <!-- ============================================================ -->
     <actions>
-        <!-- Deploy Action -->
+        <!-- Deploy Action（最高频动作保留右键顶层入口；其余动作统一收拢进 DeployX 二级菜单，
+             避免顶层平铺 10+ Action 霸占上下文菜单。所有动作仍可通过二级菜单 / 快捷键访问） -->
         <action id="DeployX.Deploy"
                 class="com.alianga.idea.deploy.action.DeployAction"
                 icon="/icons/toolWindow.svg">
@@ -129,8 +130,6 @@
         <action id="DeployX.SyncFile"
                 class="com.alianga.idea.deploy.action.SyncFileAction"
                 icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt Y"/>
         </action>
 
@@ -138,8 +137,6 @@
         <action id="DeployX.QuickPush"
                 class="com.alianga.idea.deploy.action.QuickPushAction"
                 icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift 3"/>
             <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift P"/>
         </action>
@@ -147,32 +144,22 @@
         <!-- Pull From Server Action -->
         <action id="DeployX.PullFromServer"
                 class="com.alianga.idea.deploy.action.PullFromServerAction"
-                icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
-        </action>
+                icon="/icons/toolWindow.svg"/>
 
         <!-- 1.0.8 新增：预览拉取（右键） -->
         <action id="DeployX.PreviewPull"
                 class="com.alianga.idea.deploy.action.PreviewPullAction"
-                icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
-        </action>
+                icon="/icons/toolWindow.svg"/>
 
         <!-- Preview Sync Action -->
         <action id="DeployX.PreviewSync"
                 class="com.alianga.idea.deploy.action.PreviewSyncAction"
-                icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-        </action>
+                icon="/icons/toolWindow.svg"/>
 
         <!-- Open SSH Terminal Action -->
         <action id="DeployX.OpenSshTerminal"
                 class="com.alianga.idea.deploy.action.OpenSshTerminalAction"
                 icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift 4"/>
             <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt T"/>
         </action>
@@ -180,26 +167,17 @@
         <!-- Open Remote File Browser Action -->
         <action id="DeployX.OpenRemoteBrowser"
                 class="com.alianga.idea.deploy.action.OpenRemoteFileBrowserAction"
-                icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
-        </action>
+                icon="/icons/toolWindow.svg"/>
 
         <!-- Open Script Library Action -->
         <action id="DeployX.OpenScriptLibrary"
                 class="com.alianga.idea.deploy.action.OpenScriptLibraryAction"
-                icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
-        </action>
+                icon="/icons/toolWindow.svg"/>
 
         <!-- Run Script From Selection Action -->
         <action id="DeployX.RunScriptOnSelection"
                 class="com.alianga.idea.deploy.action.RunScriptOnSelectionAction"
-                icon="/icons/toolWindow.svg">
-            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
-            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
-        </action>
+                icon="/icons/toolWindow.svg"/>
 
         <!-- Show DeployX Quick Menu Action (Alt+Shift+Z) -->
         <action id="DeployX.ShowMenu"
@@ -208,12 +186,13 @@
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift Z"/>
         </action>
 
-        <!-- DeployX Submenu -->
+        <!-- DeployX Submenu（项目视图 / 编辑器右键的唯一插件入口） -->
         <group id="DeployX.MenuGroup"
                class="com.alianga.idea.deploy.action.DeployXMenuGroup"
                popup="true"
                icon="/icons/toolWindow.svg">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
 
             <reference id="DeployX.Deploy"/>
             <reference id="DeployX.SyncFile"/>
