@@ -56,21 +56,29 @@ abstract class AbstractDeployAction<T> : AnAction() {
         val mappingIdsByServerId: Map<String, String> = emptyMap()
     )
 
-    /** 1.1.0：被隐藏（无匹配映射）的服务器数量，供对话框提示 */
-    protected var hiddenServerCount: Int = 0
+    /**
+     * 本次触发上下文（每次 actionPerformed 构造，随调用链显式传递）。
+     *
+     * AnAction 是 IDE 进程级单例，任何运行态都不允许存为实例字段——
+     * 多项目窗口并发触发时会互相覆盖。此处把原先的 hiddenServerCount / selectedPaths
+     * 收拢为不可变上下文对象。
+     */
+    data class ActionContext(
+        /** 1.1.1：本次选中的本地路径（对话框副标题 / 空状态） */
+        val selectedPaths: List<String>,
+        /** 1.1.0：被隐藏（无匹配映射）的服务器数量，供对话框提示 */
+        val hiddenServerCount: Int
+    )
 
     /** 1.1.0：对话框确认按钮的具体动词（不再用通用「OK」） */
     protected open fun okText(): String = DeployXBundle.message("dialog.server.select.ok.deploy")
 
-    /** 1.1.1：本次选中的本地路径（对话框副标题 / 空状态） */
-    protected var selectedPaths: List<String> = emptyList()
-
     /** 1.1.1：部署模式在对话框底部显示流程说明；只有部署动作为 true */
     protected open fun deployMode(): Boolean = okText() == DeployXBundle.message("dialog.server.select.ok.deploy")
 
-    private fun showEmptyDialog(reason: String) {
-        ServerSelectionDialog(emptyList(), dialogTitle(), dialogMessage(selectedPaths.size), okText = okText(),
-            selectedPaths = selectedPaths, deployMode = deployMode(), emptyReason = reason).show()
+    private fun showEmptyDialog(context: ActionContext, reason: String) {
+        ServerSelectionDialog(emptyList(), dialogTitle(), dialogMessage(context.selectedPaths.size), okText = okText(),
+            selectedPaths = context.selectedPaths, deployMode = deployMode(), emptyReason = reason).show()
     }
 
     final override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -86,10 +94,10 @@ abstract class AbstractDeployAction<T> : AnAction() {
                 mappingManager.resolveMappingsByLocalPath(file.path, file.isDirectory)
             }.filterValues { it.isNotEmpty() }
 
-        selectedPaths = files.map { it.path }
+        val selectedPaths = files.map { it.path }
         // 1.1.1：无可用服务器时在对话框内显示空状态（说明 + 路径 +「添加目录映射…」），不再弹通知
         if (resolvedByFile.isEmpty()) {
-            showEmptyDialog(DeployXBundle.message("notification.noMappingFound"))
+            showEmptyDialog(ActionContext(selectedPaths, 0), DeployXBundle.message("notification.noMappingFound"))
             return
         }
 
@@ -99,13 +107,14 @@ abstract class AbstractDeployAction<T> : AnAction() {
             resolvedByFile.values.map { list -> list.map { it.mapping.serverId } }
         )
         val availableServers = coveringIds.mapNotNull { ServerManager.getInstance().getServer(it) }
-        hiddenServerCount = (ServerManager.getInstance().getServers().size - availableServers.size).coerceAtLeast(0)
+        val hiddenServerCount = (ServerManager.getInstance().getServers().size - availableServers.size).coerceAtLeast(0)
+        val context = ActionContext(selectedPaths, hiddenServerCount)
         if (availableServers.isEmpty()) {
-            showEmptyDialog(DeployXBundle.message("notification.noCommonMapping"))
+            showEmptyDialog(context, DeployXBundle.message("notification.noCommonMapping"))
             return
         }
 
-        val multiSelection = selectServers(availableServers, resolvedByFile, files.size) ?: return
+        val multiSelection = selectServers(availableServers, resolvedByFile, files.size, context) ?: return
 
         ToolWindowManager.getInstance(project).getToolWindow("DeployX")?.show()
 
@@ -145,7 +154,8 @@ abstract class AbstractDeployAction<T> : AnAction() {
     protected open fun selectServer(
         servers: List<ServerConfig>,
         resolvedByFile: Map<VirtualFile, List<MappingManager.ResolvedMapping>>,
-        fileCount: Int
+        fileCount: Int,
+        context: ActionContext
     ): ServerSelectionResult? {
         if (servers.isEmpty()) return null
         val commandAvailability = ActionUtils.buildCommandAvailability(resolvedByFile.values.flatten())
@@ -158,8 +168,8 @@ abstract class AbstractDeployAction<T> : AnAction() {
             // 1.0.8：嵌套映射歧义时在对话框内提供映射选择
             resolvedByServerId = ActionUtils.buildResolvedByServerId(resolvedByFile),
             okText = okText(),
-            hiddenServerCount = hiddenServerCount,
-            selectedPaths = selectedPaths,
+            hiddenServerCount = context.hiddenServerCount,
+            selectedPaths = context.selectedPaths,
             deployMode = deployMode()
         )
         if (!dialog.showAndGet()) return null
@@ -180,7 +190,8 @@ abstract class AbstractDeployAction<T> : AnAction() {
     protected open fun selectServers(
         servers: List<ServerConfig>,
         resolvedByFile: Map<VirtualFile, List<MappingManager.ResolvedMapping>>,
-        fileCount: Int
+        fileCount: Int,
+        context: ActionContext
     ): MultiServerSelectionResult? {
         if (servers.isEmpty()) return null
         val commandAvailability = ActionUtils.buildCommandAvailability(resolvedByFile.values.flatten())
@@ -193,8 +204,8 @@ abstract class AbstractDeployAction<T> : AnAction() {
             // 1.0.8：嵌套映射歧义时在对话框内提供映射选择
             resolvedByServerId = ActionUtils.buildResolvedByServerId(resolvedByFile),
             okText = okText(),
-            hiddenServerCount = hiddenServerCount,
-            selectedPaths = selectedPaths,
+            hiddenServerCount = context.hiddenServerCount,
+            selectedPaths = context.selectedPaths,
             deployMode = deployMode()
         )
         if (!dialog.showAndGet()) return null

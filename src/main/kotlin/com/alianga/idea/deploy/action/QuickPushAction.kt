@@ -20,7 +20,8 @@ class QuickPushAction : AbstractDeployAction<UploadItem>() {
     override fun selectServers(
         servers: List<ServerConfig>,
         resolvedByFile: Map<VirtualFile, List<MappingManager.ResolvedMapping>>,
-        fileCount: Int
+        fileCount: Int,
+        context: ActionContext
     ): MultiServerSelectionResult? {
         if (servers.isEmpty()) return null
         val commandAvailability = ActionUtils.buildCommandAvailability(resolvedByFile.values.flatten())
@@ -46,8 +47,8 @@ class QuickPushAction : AbstractDeployAction<UploadItem>() {
             commandAvailabilityByServerId = commandAvailability,
             resolvedByServerId = resolvedByServerId,
             okText = okText(),
-            hiddenServerCount = hiddenServerCount,
-            selectedPaths = selectedPaths
+            hiddenServerCount = context.hiddenServerCount,
+            selectedPaths = context.selectedPaths
         )
         if (!dialog.showAndGet()) return null
         val selected = dialog.selectedServers.ifEmpty { listOfNotNull(dialog.selectedServer) }
