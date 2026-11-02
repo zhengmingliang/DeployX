@@ -384,7 +384,17 @@ class RemoteFileBrowserPanel(private val project: Project) : JPanel(BorderLayout
                 var entries: List<RemoteFileEntry>? = null
                 var error: String? = null
                 try { indicator.checkCanceled(); entries = sess?.listDirectory(path) }
-                catch (e: ProcessCanceledException) { return }
+                catch (e: ProcessCanceledException) {
+                    // 用户取消：EDT 上复位加载状态并清掉占位节点，允许之后重新展开加载
+                    ApplicationManager.getApplication().invokeLater {
+                        if (isDisposed) return@invokeLater
+                        isLoading = false
+                        node.loaded = false
+                        node.removeAllChildren()
+                        treeModel.reload(node)
+                    }
+                    return
+                }
                 catch (e: Exception) { LOG.warn("Failed to list: $path", e); error = e.message ?: e.toString() }
 
                 ApplicationManager.getApplication().invokeLater {
