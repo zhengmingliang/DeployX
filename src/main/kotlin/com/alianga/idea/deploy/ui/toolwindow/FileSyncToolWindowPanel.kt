@@ -1012,9 +1012,9 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
      * @param onProgressDone EDT 上的完成回调，接收 (取消令牌, taskBody 返回值)
      * @param taskBody 后台线程执行体，接收取消令牌，返回结果给 onProgressDone
      */
-    private fun <T> launchCancelableTask(
+    private fun <T : Any> launchCancelableTask(
         title: String,
-        onProgressDone: (DeployCancelToken, T) -> Unit,
+        onProgressDone: (DeployCancelToken, T?) -> Unit,
         taskBody: (DeployCancelToken) -> T
     ) {
         val cancelToken = DeployCancelToken()
@@ -1064,7 +1064,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                     abortButton.isEnabled = false
                     currentCancelToken = null
                     updateRerunEnabled()
-                    onProgressDone(cancelToken, result as T)
+                    // 任务被终止/异常时 result 为 null：回调声明为可空参数，避免强转非空在 EDT 抛 NPE
+                    onProgressDone(cancelToken, result)
                     tabBar.setBadge(1, null)
                     onTaskFinished(title, cancelToken, com.alianga.idea.deploy.ui.TaskOutcome.failed(result))
                 }
@@ -1695,11 +1696,11 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Redeploying...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult ->
-                progressBar.value = if (result.success) 100 else progressBar.value
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult? ->
+                progressBar.value = if (result?.success == true) 100 else progressBar.value
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.deployComplete")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.deployComplete")
                     else -> DeployXBundle.message("toolwindow.progress.deployFailed")
                 }
                 refreshHistory()
@@ -1896,16 +1897,17 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Batch Uploading...",
-            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult> ->
-                val successCount = results.count { it.success }
-                updateLastReport("UPLOAD", results.mapNotNull { it.reportGroup })
+            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult>? ->
+                val safeResults = results.orEmpty()
+                val successCount = safeResults.count { it.success }
+                updateLastReport("UPLOAD", safeResults.mapNotNull { it.reportGroup })
                 progressBar.value = 100
                 progressLabel.text = if (token.isCancelled())
                     DeployXBundle.message("toolwindow.progress.aborted")
                 else
-                    DeployXBundle.message("toolwindow.progress.uploadComplete", successCount, results.size)
+                    DeployXBundle.message("toolwindow.progress.uploadComplete", successCount, safeResults.size)
                 refreshHistory()
-                if (!token.isCancelled()) notifyTransferResult(successCount, results.size)
+                if (!token.isCancelled()) notifyTransferResult(successCount, safeResults.size)
             },
             taskBody = { cancelToken ->
                 deployService.uploadBatch(
@@ -1939,16 +1941,17 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Batch Deploying...",
-            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.DeployResult> ->
-                val successCount = results.count { it.success }
-                updateLastReport("DEPLOY", results.mapNotNull { it.reportGroup })
+            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.DeployResult>? ->
+                val safeResults = results.orEmpty()
+                val successCount = safeResults.count { it.success }
+                updateLastReport("DEPLOY", safeResults.mapNotNull { it.reportGroup })
                 progressBar.value = 100
                 progressLabel.text = if (token.isCancelled())
                     DeployXBundle.message("toolwindow.progress.aborted")
                 else
-                    DeployXBundle.message("toolwindow.progress.batchDeployComplete", successCount, results.size)
+                    DeployXBundle.message("toolwindow.progress.batchDeployComplete", successCount, safeResults.size)
                 refreshHistory()
-                if (!token.isCancelled()) notifyTransferResult(successCount, results.size)
+                if (!token.isCancelled()) notifyTransferResult(successCount, safeResults.size)
             },
             taskBody = { cancelToken ->
                 deployService.deployBatch(
@@ -1982,13 +1985,14 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Batch Previewing...",
-            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult> ->
-                val successCount = results.count { it.success }
+            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult>? ->
+                val safeResults = results.orEmpty()
+                val successCount = safeResults.count { it.success }
                 progressBar.value = 100
                 progressLabel.text = if (token.isCancelled())
                     DeployXBundle.message("toolwindow.progress.aborted")
                 else
-                    DeployXBundle.message("toolwindow.progress.batchPreviewComplete", successCount, results.size)
+                    DeployXBundle.message("toolwindow.progress.batchPreviewComplete", successCount, safeResults.size)
             },
             taskBody = { cancelToken ->
                 deployService.uploadBatch(
@@ -2031,15 +2035,16 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Batch Pulling...",
-            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult> ->
-                val successCount = results.count { it.success }
+            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult>? ->
+                val safeResults = results.orEmpty()
+                val successCount = safeResults.count { it.success }
                 progressBar.value = 100
                 progressLabel.text = if (token.isCancelled())
                     DeployXBundle.message("toolwindow.progress.aborted")
                 else
                     DeployXBundle.message("toolwindow.progress.pullComplete")
                 refreshHistory()
-                if (!token.isCancelled()) notifyTransferResult(successCount, results.size)
+                if (!token.isCancelled()) notifyTransferResult(successCount, safeResults.size)
             },
             taskBody = { cancelToken ->
                 deployService.downloadBatch(
@@ -2074,9 +2079,10 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Batch Previewing Pull...",
-            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult> ->
-                val successCount = results.count { it.success }
-                updateLastReport("PULL", results.mapNotNull { it.reportGroup })
+            onProgressDone = { token, results: List<com.alianga.idea.deploy.model.SyncResult>? ->
+                val safeResults = results.orEmpty()
+                val successCount = safeResults.count { it.success }
+                updateLastReport("PULL", safeResults.mapNotNull { it.reportGroup })
                 progressBar.value = 100
                 progressLabel.text = if (token.isCancelled())
                     DeployXBundle.message("toolwindow.progress.aborted")
@@ -2114,13 +2120,13 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Deploying...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult ->
-                progressBar.value = if (result.success) 100 else progressBar.value
-                updateLastReport("DEPLOY", listOfNotNull(result.reportGroup))
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult? ->
+                progressBar.value = if (result?.success == true) 100 else progressBar.value
+                updateLastReport("DEPLOY", listOfNotNull(result?.reportGroup))
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.deployComplete")
-                    else -> DeployXBundle.message("toolwindow.progress.deployFailedWithError", result.error ?: "")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.deployComplete")
+                    else -> DeployXBundle.message("toolwindow.progress.deployFailedWithError", result?.error ?: "")
                 }
                 refreshHistory()
             },
@@ -2153,13 +2159,13 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Quick Push...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult ->
-                progressBar.value = if (result.success) 100 else progressBar.value
-                updateLastReport("QUICK_PUSH", listOfNotNull(result.reportGroup))
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult? ->
+                progressBar.value = if (result?.success == true) 100 else progressBar.value
+                updateLastReport("QUICK_PUSH", listOfNotNull(result?.reportGroup))
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.pushComplete")
-                    else -> DeployXBundle.message("toolwindow.progress.pushFailedWithError", result.error ?: "")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.pushComplete")
+                    else -> DeployXBundle.message("toolwindow.progress.pushFailedWithError", result?.error ?: "")
                 }
                 refreshHistory()
             },
@@ -2190,13 +2196,13 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Previewing Sync...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.SyncResult ->
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.SyncResult? ->
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.previewComplete")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.previewComplete")
                     else -> DeployXBundle.message("toolwindow.progress.previewFailed")
                 }
-                if (!token.isCancelled() && !result.success) appendLog("[ERROR] ${result.error}")
+                if (!token.isCancelled() && result?.success == false) appendLog("[ERROR] ${result?.error}")
             },
             taskBody = { cancelToken ->
                 SyncService.getInstance().previewSync(localPath, remotePath, serverId) { line ->
@@ -2386,13 +2392,13 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Previewing Sync...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.SyncResult ->
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.SyncResult? ->
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.previewComplete")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.previewComplete")
                     else -> DeployXBundle.message("toolwindow.progress.previewFailed")
                 }
-                if (!token.isCancelled() && !result.success) appendLog("[ERROR] ${result.error}")
+                if (!token.isCancelled() && result?.success == false) appendLog("[ERROR] ${result?.error}")
             },
             taskBody = { cancelToken ->
                 // previewSync 内部走 TransferService.transfer（dry-run），TransferService 已支持 cancelToken
@@ -2427,13 +2433,13 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Previewing Pull...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.SyncResult ->
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.SyncResult? ->
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.previewPullComplete")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.previewPullComplete")
                     else -> DeployXBundle.message("toolwindow.progress.previewPullFailed")
                 }
-                if (!token.isCancelled() && !result.success) appendLog("[ERROR] ${result.error}")
+                if (!token.isCancelled() && result?.success == false) appendLog("[ERROR] ${result?.error}")
             },
             taskBody = { _ ->
                 SyncService.getInstance().previewPull(remotePath, localPath, serverId) { line ->
@@ -2516,12 +2522,12 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Deploying...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult ->
-                progressBar.value = if (result.success) 100 else progressBar.value
-                updateLastReport("MANUAL_DEPLOY", listOfNotNull(result.reportGroup))
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult? ->
+                progressBar.value = if (result?.success == true) 100 else progressBar.value
+                updateLastReport("MANUAL_DEPLOY", listOfNotNull(result?.reportGroup))
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.deployComplete")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.deployComplete")
                     else -> DeployXBundle.message("toolwindow.progress.deployFailed")
                 }
                 refreshHistory()
@@ -2561,12 +2567,12 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
         launchCancelableTask(
             "Quick Push...",
-            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult ->
-                progressBar.value = if (result.success) 100 else progressBar.value
-                updateLastReport("QUICK_PUSH", listOfNotNull(result.reportGroup))
+            onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult? ->
+                progressBar.value = if (result?.success == true) 100 else progressBar.value
+                updateLastReport("QUICK_PUSH", listOfNotNull(result?.reportGroup))
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
-                    result.success -> DeployXBundle.message("toolwindow.progress.pushComplete")
+                    result?.success == true -> DeployXBundle.message("toolwindow.progress.pushComplete")
                     else -> DeployXBundle.message("toolwindow.progress.pushFailed")
                 }
                 refreshHistory()
