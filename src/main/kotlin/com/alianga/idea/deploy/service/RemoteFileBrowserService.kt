@@ -318,8 +318,12 @@ class RemoteFileBrowserService : Disposable {
         private inline fun <T> withRetry(op: () -> T): T {
             try {
                 return op()
-            } catch (e: IOException) {
-                LOG.info("SFTP I/O error, reconnecting to ${server.displayAddress}: ${e.message}")
+            } catch (e: Exception) {
+                // JSch 协议异常（SftpException/JSchException，继承自 Exception 而非 IOException）
+                // 与 IO 异常一样可能是连接中断导致，统一走重连重试；ProcessCanceledException 等
+                // 用户取消信号原样上抛，不重试。
+                if (e is ProcessCanceledException) throw e
+                LOG.info("SFTP error, reconnecting to ${server.displayAddress}: ${e.message}")
                 forceDisconnect()
                 if (!ensureConnected()) throw e
                 return op()
