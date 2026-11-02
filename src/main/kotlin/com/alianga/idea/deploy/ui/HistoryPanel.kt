@@ -29,7 +29,7 @@ class HistoryPanel : JPanel(BorderLayout()) {
             add(JButton(DeployXBundle.message("toolwindow.history.refresh")).apply {
                 addActionListener { refreshHistory() }
             })
-            add(Box.createHorizontalStrut(8))
+            add(Box.createHorizontalStrut(DeployXSpacing.strutMedium()))
             add(JButton(DeployXBundle.message("toolwindow.history.clear")).apply {
                 addActionListener { clearHistory() }
             })

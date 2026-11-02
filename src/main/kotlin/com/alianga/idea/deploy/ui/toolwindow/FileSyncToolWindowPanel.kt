@@ -3,6 +3,7 @@ package com.alianga.idea.deploy.ui.toolwindow
 import com.alianga.idea.deploy.action.ActionUtils
 import com.alianga.idea.deploy.DeployXBundle
 import com.alianga.idea.deploy.config.FileSyncSettings
+import com.alianga.idea.deploy.ui.DeployXSpacing
 import com.alianga.idea.deploy.model.DeployItem
 import com.alianga.idea.deploy.model.DeployRequest
 import com.alianga.idea.deploy.model.DownloadItem
@@ -450,9 +451,9 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         val serverButtonsPanel = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.X_AXIS)
             add(browseRemoteButton)
-            add(Box.createHorizontalStrut(4))
+            add(DeployXSpacing.horizontalStrut())
             add(openTerminalButton)
-            add(Box.createHorizontalStrut(4))
+            add(DeployXSpacing.horizontalStrut())
             // 1.0.9：保存为映射改为小图标，放服务器行最右，不再占用底部动作区
             add(saveAsMappingButton)
         }
@@ -486,16 +487,16 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         serverPathGroup = com.alianga.idea.deploy.ui.GroupHeader(DeployXBundle.message("toolwindow.group.serverAndPaths"), serverPathPanel)
 
         // 分组 2：部署选项（备份/解压，未勾选时缩进子字段灰显）
-        // 缩进由子 Panel 的 EmptyBorder left=12 实现
+        // 缩进由子 Panel 的 EmptyBorder left=DeployXSpacing.subIndent() 实现（统一二级缩进令牌）
         backupIndentedPanel = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.emptyLeft(12)
+            border = JBUI.Borders.emptyLeft(DeployXSpacing.subIndent())
             val inner = FormBuilder.createFormBuilder()
                 .addComponent(AdaptiveRowPanel.labeled(backupDirLabel, backupDirField))
                 .panel
             add(inner, BorderLayout.CENTER)
         }
         unzipIndentedPanel = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.emptyLeft(12)
+            border = JBUI.Borders.emptyLeft(DeployXSpacing.subIndent())
             val inner = FormBuilder.createFormBuilder()
                 .addComponent(AdaptiveRowPanel.labeled(unzipDirLabel, unzipDestField))
                 .panel
@@ -513,7 +514,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         // 1.1.1：命令改为复选框 + 勾选后展开的 2 行命令框（缩进），下方注释「在远程目录执行 · 每行一条」
         fun commandBlock(field: JComponent): JPanel = JPanel(BorderLayout()).apply {
             isOpaque = false
-            border = JBUI.Borders.emptyLeft(22)
+            border = JBUI.Borders.emptyLeft(DeployXSpacing.cmdIndent())
             add(field, BorderLayout.CENTER)
             add(JBLabel(DeployXBundle.message("toolwindow.command.comment")).apply {
                 font = JBUI.Fonts.smallFont(); foreground = DeployXColors.secondary
@@ -550,8 +551,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             override fun getPreferredSize(): Dimension =
                 Dimension(layout.minimumLayoutSize(this).width, layout.preferredLayoutSize(this).height)
         }.apply {
-            border = JBUI.Borders.emptyTop(8)
-            layout = com.alianga.idea.deploy.ui.ActionBarLayout(pullSplitButton, deploySplitButton, JBUI.scale(8))
+            border = JBUI.Borders.emptyTop(DeployXSpacing.strutMedium())
+            layout = com.alianga.idea.deploy.ui.ActionBarLayout(pullSplitButton, deploySplitButton, DeployXSpacing.strutMedium())
             add(pullSplitButton)
             add(deploySplitButton)
             addComponentListener(object : java.awt.event.ComponentAdapter() {

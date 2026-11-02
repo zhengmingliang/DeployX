@@ -70,7 +70,7 @@ class ServerSelectionDialog(
         }
         val mappingPanel = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            border = JBUI.Borders.emptyLeft(28)
+            border = JBUI.Borders.emptyLeft(com.alianga.idea.deploy.ui.DeployXSpacing.subIndent())
             isOpaque = false
             val g = ButtonGroup()
             radios.forEach { g.add(it); it.alignmentX = Component.LEFT_ALIGNMENT; add(it) }
