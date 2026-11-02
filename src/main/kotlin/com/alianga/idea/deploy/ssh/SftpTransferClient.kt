@@ -72,6 +72,8 @@ class SftpTransferClient {
                 var count = 0
                 var totalSize = 0L
                 val transferredFiles = mutableListOf<String>()
+                // 本次上传会话内已确认存在的远程目录缓存（跨 relativePaths 共享）
+                val knownDirs = mutableSetOf<String>()
 
                 relativePaths.forEach { rawRelative ->
                     cancelToken?.throwIfCancelled()
@@ -82,7 +84,7 @@ class SftpTransferClient {
                         logCallback?.invoke(DeployXBundle.message("ssh.sftp.skipLocalNotFound", source))
                         return@forEach
                     }
-                    val uploaded = uploadPath(channel, sourceBase, source, remoteBase, matchers, logCallback, progressCallback, transferredFiles, cancelToken)
+                    val uploaded = uploadPath(channel, sourceBase, source, remoteBase, matchers, logCallback, progressCallback, transferredFiles, cancelToken, knownDirs)
                     count += uploaded.first
                     totalSize += uploaded.second
                 }
@@ -202,7 +204,8 @@ class SftpTransferClient {
         logCallback: ((String) -> Unit)?,
         progressCallback: ((RsyncWrapper.SyncProgress) -> Unit)?,
         transferredFiles: MutableList<String> = mutableListOf(),
-        cancelToken: DeployCancelToken? = null
+        cancelToken: DeployCancelToken? = null,
+        knownDirs: MutableSet<String> = mutableSetOf()
     ): Pair<Int, Long> {
         var count = 0
         var totalSize = 0L
@@ -214,9 +217,9 @@ class SftpTransferClient {
                     if (rel.isBlank() || isExcluded(rel, matchers)) return@forEach
                     val remotePath = joinRemotePath(remoteBase, rel)
                     if (Files.isDirectory(path)) {
-                        ensureRemoteDir(channel, remotePath)
+                        ensureRemoteDir(channel, remotePath, knownDirs)
                     } else {
-                        ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase))
+                        ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
                         logCallback?.invoke("[SFTP] $path -> $remotePath")
                         channel.put(path.toString(), remotePath)
                         count++
@@ -230,7 +233,7 @@ class SftpTransferClient {
             val rel = sourceBase.relativize(source).toString().replace(File.separatorChar, '/')
             if (!isExcluded(rel, matchers)) {
                 val remotePath = joinRemotePath(remoteBase, rel)
-                ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase))
+                ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
                 logCallback?.invoke("[SFTP] $source -> $remotePath")
                 channel.put(source.toString(), remotePath)
                 count++
@@ -242,17 +245,28 @@ class SftpTransferClient {
         return count to totalSize
     }
 
-    private fun ensureRemoteDir(channel: ChannelSftp, remoteDir: String) {
+    /**
+     * 确保远程目录存在。
+     *
+     * [knownDirs] 为本次传输会话内已确认存在的目录缓存：已确认的整条路径直接跳过逐级 cd 探测，
+     * 避免对同一目录树下的每个文件重复发起 O(depth) 次 SFTP 协议往返。
+     * 缓存生命周期与单次上传任务一致（调用方每次上传新建一个 Set），不存在跨任务过期问题。
+     */
+    private fun ensureRemoteDir(channel: ChannelSftp, remoteDir: String, knownDirs: MutableSet<String> = mutableSetOf()) {
         val normalized = remoteDir.replace("\\", "/").trimEnd('/')
         if (normalized.isBlank() || normalized == "/") return
+        // 整条路径已在本次会话中确认过（或刚创建），无需再逐级探测
+        if (normalized in knownDirs) return
         var current = if (normalized.startsWith('/')) "/" else ""
         normalized.trim('/').split('/').filter { it.isNotBlank() }.forEach { part ->
             current = if (current == "/" || current.isBlank()) "$current$part" else "$current/$part"
+            if (current in knownDirs) return@forEach
             try {
                 channel.cd(current)
             } catch (_: Exception) {
                 channel.mkdir(current)
             }
+            knownDirs.add(current)
         }
     }
 
