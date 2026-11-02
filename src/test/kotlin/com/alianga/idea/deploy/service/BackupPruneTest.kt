@@ -86,4 +86,52 @@ class BackupPruneTest {
     @Test
     fun emptyOutputYieldsNoDeletions() {
         assertTrue(BackupService.selectStaleBackups("", keep = 1).isEmpty())
-    }}
+    }
+
+    /** P1-7：批量存在性探测命令组装 */
+    @Test
+    fun existenceCheckCommandQuotesPathsAndGuardsInjection() {
+        val cmd = BackupService.buildExistenceCheckCommand(
+            "/opt/app", listOf("lib/a.jar", "my dir/b.conf", "x'; rm -rf /; 'y")
+        )
+        assertNotNull(cmd)
+        // 基础形态：cd 到 baseDir + for 循环逐个 [ -e ]
+        assertTrue(cmd!!.startsWith("cd '/opt/app' 2>/dev/null && for f in "))
+        // 每个候选都被单引号包裹（防注入/空格破坏）
+        assertTrue(cmd.contains("'lib/a.jar'"))
+        assertTrue(cmd.contains("'my dir/b.conf'"))
+        assertTrue(cmd.contains("'x'\\''; rm -rf /; '\\''y'"))
+    }
+
+    @Test
+    fun existenceCheckCommandNullForEmptyCandidates() {
+        assertNull(BackupService.buildExistenceCheckCommand("/opt/app", emptyList()))
+    }
+
+    /** P1-7：批量探测结果解析——仅保留候选集合内的行 */
+    @Test
+    fun parseExistingPathsFiltersToKnownCandidates() {
+        val candidates = listOf("lib/a.jar", "conf/app.properties")
+        val result = BackupService.parseExistingPaths(
+            com.alianga.idea.deploy.ssh.SshConnection.CommandResult(
+                success = true,
+                output = "lib/a.jar\nconf/app.properties\ngone/missing.jar\n",
+                error = "",
+                exitCode = 0
+            ),
+            candidates
+        )
+        assertEquals(listOf("lib/a.jar", "conf/app.properties"), result)
+    }
+
+    @Test
+    fun parseExistingPathsEmptyOnFailure() {
+        val result = BackupService.parseExistingPaths(
+            com.alianga.idea.deploy.ssh.SshConnection.CommandResult(
+                success = false, output = "whatever", error = "cd failed", exitCode = 1
+            ),
+            listOf("lib/a.jar")
+        )
+        assertTrue(result.isEmpty())
+    }
+}

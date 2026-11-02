@@ -33,9 +33,12 @@ object BackupService {
     ): BackupResult {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss").format(Date())
 
-        val existingPaths = relativePaths.map { it.trim('/') }.filter { it.isNotBlank() }.filter { relativePath ->
-            val remotePath = RemotePathUtils.joinRemotePath(remoteBaseDir, relativePath)
-            sshConnection.executeCommand("test -e ${shellQuote(remotePath)}", cancelToken = cancelToken).success
+        val candidates = relativePaths.map { it.trim('/') }.filter { it.isNotBlank() }
+        // 单条复合命令批量探测存在性：O(1) 次 SSH 往返替代逐文件 test -e 的 O(N) 次往返
+        val checkCmd = buildExistenceCheckCommand(remoteBaseDir, candidates)
+        val existingPaths = if (checkCmd == null) emptyList() else {
+            val checkResult = sshConnection.executeCommand(checkCmd, cancelToken = cancelToken)
+            parseExistingPaths(checkResult, candidates)
         }
 
         if (existingPaths.isEmpty()) {
@@ -218,6 +221,32 @@ object BackupService {
         if (pruned > 0) {
             logCallback?.invoke(DeployXBundle.message("deploy.log.pruneBackups", pruned, keep))
         }
+    }
+
+    /**
+     * 构建批量存在性探测命令：一次 SSH 往返返回所有存在的相对路径（每行一个）。
+     * 空列表返回 null（无需探测）。
+     */
+    internal fun buildExistenceCheckCommand(remoteBaseDir: String, candidates: List<String>): String? {
+        if (candidates.isEmpty()) return null
+        // for 循环 + [ -e ] 输出存在的项；候选路径经单引号转义，防注入与空格破坏语法
+        val quoted = candidates.joinToString(" ") { shellQuote(it) }
+        return "cd ${shellQuote(remoteBaseDir)} 2>/dev/null && for f in $quoted; do [ -e \"\$f\" ] && printf '%s\\n' \"\$f\"; done"
+    }
+
+    /**
+     * 解析批量探测结果：命令成功时输出即存在的相对路径列表；
+     * 命令失败（如 baseDir 不存在）返回空列表。
+     */
+    internal fun parseExistingPaths(
+        checkResult: SshConnection.CommandResult,
+        candidates: List<String>
+    ): List<String> {
+        if (!checkResult.success) return emptyList()
+        val candidateSet = candidates.toHashSet()
+        return checkResult.output.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it in candidateSet }
     }
 
     /**
