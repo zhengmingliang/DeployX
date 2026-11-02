@@ -16,8 +16,55 @@ object RollbackCommands {
     /** Shell 单引号转义（与原 RollbackService.shellEscape 一致） */
     fun esc(path: String): String = path.replace("'", "'\\''")
 
-    fun restore(backupFile: String, targetDir: String): String =
-        "tar -xzf '${esc(backupFile)}' -C '${esc(targetDir)}' 2>&1"
+    /**
+     * 判断路径是否为"解压目标应为父目录"的形态。
+     * 带扩展名的备份文件名提示 targetPath 记录的可能是单个文件（而非目录），
+     * 此时 tar/unzip 的 -C/-d 目标必须用其父目录。
+     */
+    internal fun isFilePathTarget(targetPath: String): Boolean {
+        val name = targetPath.trimEnd('/').substringAfterLast('/')
+        if (name.isBlank()) return false
+        // 无扩展名视为目录；有扩展名（如 .jar / .properties / .yml）视为单文件（点开头如 .bashrc 不算）
+        val dot = name.lastIndexOf('.')
+        return dot > 0 && name.length - dot in 2..12 &&
+            name.substring(dot + 1).lowercase().all { it.isLetterOrDigit() }
+    }
+
+    /** 单文件目标时取父目录作为解压目标 */
+    internal fun extractionTarget(targetPath: String): String =
+        if (isFilePathTarget(targetPath)) targetPath.trimEnd('/').substringBeforeLast('/', targetPath) else targetPath
+
+    /** 按备份文件扩展名选择解压命令（null 表示不支持该格式） */
+    internal fun extractCommandFor(backupFile: String): String? = when {
+        backupFile.lowercase().endsWith(".zip") -> "unzip -o"
+        backupFile.lowercase().endsWith(".tar.gz") || backupFile.lowercase().endsWith(".tgz") -> "tar -xzf"
+        backupFile.lowercase().endsWith(".tar.bz2") || backupFile.lowercase().endsWith(".tbz2") -> "tar -xjf"
+        backupFile.lowercase().endsWith(".tar.xz") || backupFile.lowercase().endsWith(".txz") -> "tar -xJf"
+        backupFile.lowercase().endsWith(".tar") -> "tar -xf"
+        else -> null
+    }
+
+    /**
+     * 还原命令：按备份文件扩展名分流（.zip 走 unzip -o，tar 系列走 tar -x*），
+     * 目标为单文件路径时自动降级为其父目录（tar -C / unzip -d 均要求目录）。
+     */
+    fun restore(backupFile: String, targetDir: String): String {
+        val effectiveTarget = extractionTarget(targetDir)
+        val cmd = extractCommandFor(backupFile) ?: "tar -xzf"
+        return when (cmd) {
+            "unzip -o" -> "unzip -o '${esc(backupFile)}' -d '${esc(effectiveTarget)}' 2>&1"
+            else -> "$cmd '${esc(backupFile)}' -C '${esc(effectiveTarget)}' 2>&1"
+        }
+    }
+
+    /**
+     * 列出备份文件内容的命令（按扩展名分流；zip 用 unzip -l，其余用 tar -t）。
+     * 由 [RollbackService] 在远程执行。
+     */
+    fun listCommand(backupFile: String): String = when (extractCommandFor(backupFile)) {
+        "unzip -o" -> "unzip -l '${esc(backupFile)}' 2>/dev/null"
+        else -> "tar -tzf '${esc(backupFile)}' 2>/dev/null"
+    }
 
     /** 备份当前状态：放在原备份文件同目录，文件名 rollback-pre-<时间戳>.tar.gz */
     fun backupCurrentPath(backupFile: String, timestamp: String): String {

@@ -4,6 +4,8 @@ import com.alianga.idea.deploy.model.HistoryRecord
 import com.alianga.idea.deploy.model.HistoryRecord.OperationStatus
 import com.alianga.idea.deploy.model.HistoryRecord.OperationType
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 /**
@@ -15,6 +17,48 @@ class RollbackCommandsTest {
 
     @Test fun restoreEscapesQuotes() =
         assertEquals("tar -xzf '/b/it'\\''s.tgz' -C '/t' 2>&1", RollbackCommands.restore("/b/it's.tgz", "/t"))
+
+    /** P0-4：zip 备份必须走 unzip -o，而不是硬编码 tar -xzf（必然失败） */
+    @Test fun restoreZipUsesUnzip() {
+        assertEquals(
+            "unzip -o '/bak/app_bak_2024.zip' -d '/app' 2>&1",
+            RollbackCommands.restore("/bak/app_bak_2024.zip", "/app")
+        )
+    }
+
+    /** P0-4：tar 系列按扩展名分流 */
+    @Test fun restoreDispatchesByExtension() {
+        assertEquals("tar -xzf '/b/a.tgz' -C '/t' 2>&1", RollbackCommands.restore("/b/a.tgz", "/t"))
+        assertEquals("tar -xjf '/b/a.tar.bz2' -C '/t' 2>&1", RollbackCommands.restore("/b/a.tar.bz2", "/t"))
+        assertEquals("tar -xJf '/b/a.tar.xz' -C '/t' 2>&1", RollbackCommands.restore("/b/a.tar.xz", "/t"))
+        assertEquals("tar -xf '/b/a.tar' -C '/t' 2>&1", RollbackCommands.restore("/b/a.tar", "/t"))
+    }
+
+    /** P0-4：备份内容列表命令同样按扩展名分流 */
+    @Test fun listCommandDispatchesByExtension() {
+        assertEquals("unzip -l '/bak/a.zip' 2>/dev/null", RollbackCommands.listCommand("/bak/a.zip"))
+        assertEquals("tar -tzf '/bak/a.tar.gz' 2>/dev/null", RollbackCommands.listCommand("/bak/a.tar.gz"))
+    }
+
+    /** P0-5：单文件目标回滚时 -C/-d 必须用父目录（tar -C 要求目录） */
+    @Test fun restoreSingleFileTargetUsesParentDir() {
+        assertEquals(
+            "tar -xzf '/bak/app.tar.gz' -C '/opt/app/conf' 2>&1",
+            RollbackCommands.restore("/bak/app.tar.gz", "/opt/app/conf/app.properties")
+        )
+        assertEquals(
+            "unzip -o '/bak/app.zip' -d '/opt/app/conf' 2>&1",
+            RollbackCommands.restore("/bak/app.zip", "/opt/app/conf/app.properties")
+        )
+    }
+
+    /** P0-5：目录目标不受影响；无扩展名/点开头的隐藏文件不误判 */
+    @Test fun filePathTargetDetection() {
+        assertTrue(RollbackCommands.isFilePathTarget("/opt/app/conf/app.properties"))
+        assertFalse(RollbackCommands.isFilePathTarget("/opt/app/conf"))
+        assertFalse(RollbackCommands.isFilePathTarget("/opt/app/.deploy-tmp"))
+        assertTrue(RollbackCommands.isFilePathTarget("/opt/app/app.jar"))
+    }
 
     @Test fun backupPathSameDir() {
         assertEquals("/bak/rollback-pre-X.tar.gz", RollbackCommands.backupCurrentPath("/bak/a.tar.gz", "X"))

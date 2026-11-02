@@ -75,8 +75,10 @@ class RollbackService {
 
             logCallback?.invoke(DeployXBundle.message("rollback.listingBackupContents"))
 
-            // 列出 tar.gz 中的文件
-            val listResult = connection.executeCommand("tar -tzf '${shellEscape(record.backupFilePath)}' 2>/dev/null | head -100")
+            // 列出备份文件内容（按扩展名分流：zip 用 unzip -l，tar 系列用 tar -t）
+            val listResult = connection.executeCommand(
+                RollbackCommands.listCommand(record.backupFilePath) + " | head -100"
+            )
             if (!listResult.success) {
                 logCallback?.invoke(DeployXBundle.message("rollback.error.listFailed", listResult.error ?: ""))
                 return emptyList()
@@ -164,8 +166,8 @@ class RollbackService {
                 log(DeployXBundle.message("rollback.log.backupVerified"))
                 progressCallback?.invoke(30, DeployXBundle.message("rollback.progress.listingFiles"))
 
-                // 4. 获取备份文件列表（用于报告）
-                val listResult = connection.executeCommand("tar -tzf '${shellEscape(record.backupFilePath)}' 2>/dev/null")
+                // 4. 获取备份文件列表（用于报告，按扩展名分流）
+                val listResult = connection.executeCommand(RollbackCommands.listCommand(record.backupFilePath))
                 val fileList = if (listResult.success) {
                     listResult.output.lines().filter { it.isNotBlank() }
                 } else {
