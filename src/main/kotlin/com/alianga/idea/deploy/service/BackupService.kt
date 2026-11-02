@@ -204,14 +204,13 @@ object BackupService {
     ) {
         val keep = FileSyncSettings.getInstance().maxBackups
         if (keep <= 0 || prefix.isBlank()) return
-        // 按修改时间从新到旧列出同前缀的历史备份（含本次）
+        // find 的输出顺序取决于文件系统遍历（inode 顺序），并无任何时间排序保证；
+        // 必须在应用层按解析出的时间戳显式倒序后，再决定保留/删除，否则会随机误删最新备份。
         val listResult = sshConnection.executeCommand(
-            "find ${shellQuote(backupDir)} -maxdepth 1 -type f -name ${shellQuote("${prefix}_bak_*")} -printf '%T@\\n%p\\n'"
+            "find ${shellQuote(backupDir)} -maxdepth 1 -type f -name ${shellQuote("${prefix}_bak_*")} -printf '%T@\\t%p\\n'"
         )
         if (!listResult.success) return
-        val lines = listResult.output.lines().map { it.trim() }.filter { it.isNotBlank() }
-        // 奇数行是时间戳，偶数行是路径，按时间倒序已是文件顺序
-        val stale = lines.filterIndexed { idx, _ -> idx % 2 == 1 }.drop(keep).filter { it.startsWith("/") || it.contains('/') }
+        val stale = selectStaleBackups(listResult.output, keep)
         var pruned = 0
         for (path in stale) {
             if (sshConnection.executeCommand("rm -f ${shellQuote(path)}").success) pruned++
@@ -219,6 +218,30 @@ object BackupService {
         if (pruned > 0) {
             logCallback?.invoke(DeployXBundle.message("deploy.log.pruneBackups", pruned, keep))
         }
+    }
+
+    /**
+     * 从 `find -printf '%T@\t%p\n'` 输出中挑选应删除的旧备份。
+     * 按时间戳（纳秒精度浮点）从新到旧排序，保留最新 [keep] 份，返回其余路径。
+     * 解析失败（非 GNU find / 输出异常）时返回空列表，宁可不清理也不误删。
+     */
+    internal fun selectStaleBackups(findOutput: String, keep: Int): List<String> {
+        if (keep <= 0) return emptyList()
+        data class Entry(val timestamp: Double, val path: String)
+
+        val entries = mutableListOf<Entry>()
+        findOutput.lines().map { it.trim() }.filter { it.isNotBlank() }.forEach { line ->
+            // 输出行形如 "<时间戳>\t<路径>"；以首个 Tab 分割，路径自身可含空格
+            val sep = line.indexOf('\t')
+            if (sep <= 0) return@forEach
+            val ts = line.substring(0, sep).trim().toDoubleOrNull() ?: return@forEach
+            val path = line.substring(sep + 1).trim()
+            if (path.isNotBlank()) entries.add(Entry(ts, path))
+        }
+        // 解析结果为空但输出里有内容：说明格式不符合预期（如 BusyBox find 无 -printf），放弃清理
+        val rawLineCount = findOutput.lines().count { it.isNotBlank() }
+        if (entries.isEmpty() && rawLineCount > 0) return emptyList()
+        return entries.sortedByDescending { it.timestamp }.drop(keep).map { it.path }
     }
 
     /** 单引号转义，用于拼接 shell 命令参数 */
