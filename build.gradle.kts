@@ -9,16 +9,22 @@ plugins {
 group = "com.alianga.idea.deploy"
 version = "1.1.0"
 
-// 本地 IDEA 安装路径（与 localPath 保持一致）
-val ideaHome = "/home/zml/.local/share/JetBrains/Toolbox/apps/intellij-idea-ultimate"
+// 本地 IDEA 安装路径（支持环境变量 IDEA_HOME 覆盖）
+val localIdeaDir = System.getenv("IDEA_HOME")?.let { File(it) }
+    ?: File("/home/zml/.local/share/JetBrains/Toolbox/apps/intellij-idea-ultimate")
+val hasLocalIdea = localIdeaDir.exists()
 
 // CloudTerminalRunner/CloudTerminalProcess 位于 terminal 插件的独立 module jar 中，
 // plugins.set 不会自动加入，这里手动补充（compileOnly：运行时由 IDE 的 terminal 插件提供）
-// 使用 file tree 兼容不同版本的 jar 位置
-val terminalCloudJar = fileTree(ideaHome) {
-    include("plugins/terminal/lib/**/intellij.terminal.cloud.jar")
-    include("plugins/terminal/lib/intellij.terminal.cloud.jar")
-}.singleOrNull() ?: File("$ideaHome/plugins/terminal/lib/modules/intellij.terminal.cloud.jar")
+// 本地使用已安装文件，CI/无本地环境时使用 compile-libs 回退
+val terminalCloudJar = if (hasLocalIdea) {
+    fileTree(localIdeaDir) {
+        include("plugins/terminal/lib/**/intellij.terminal.cloud.jar")
+        include("plugins/terminal/lib/intellij.terminal.cloud.jar")
+    }.singleOrNull() ?: File(localIdeaDir, "plugins/terminal/lib/modules/intellij.terminal.cloud.jar")
+} else {
+    File(projectDir, "compile-libs/intellij.terminal.cloud.jar")
+}
 
 repositories {
     mavenCentral()
@@ -50,8 +56,13 @@ tasks.test {
 }
 
 intellij {
-    // 使用本地已安装的 IntelliJ IDEA Ultimate（避免下载 ~700MB SDK）
-    localPath.set(ideaHome)
+    if (hasLocalIdea) {
+        // 使用本地已安装的 IntelliJ IDEA（避免下载 ~700MB SDK）
+        localPath.set(localIdeaDir.absolutePath)
+    } else {
+        // CI 或无本地安装环境：使用官方 2023.3.8 SDK
+        version.set("2023.3.8")
+    }
     // 依赖 terminal 插件，使其核心类在编译时可用（TerminalView/AbstractTerminalRunner 等）
     plugins.set(listOf("org.jetbrains.plugins.terminal"))
     pluginName.set("DeployX")

@@ -1,0 +1,89 @@
+name: Release & Publish Plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_to_marketplace:
+        description: 'Publish to JetBrains Marketplace'
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Tests
+        run: ./gradlew test
+
+      - name: Build Plugin Distribution
+        run: ./gradlew buildPlugin
+
+      - name: Publish to JetBrains Marketplace
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_to_marketplace == true)
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN || secrets.JETBRAINS_MARKETPLACE_TOKEN }}
+        run: ./gradlew publishPlugin
+
+      - name: Extract Release Notes
+        id: release_notes
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          VERSION="${TAG_NAME#v}"
+          python3 -c "
+          import re, sys
+          tag = '${TAG_NAME}'
+          ver = '${VERSION}'
+          notes = f'DeployX Release {tag}\n'
+          try:
+              with open('CHANGELOG.md', 'r', encoding='utf-8') as f:
+                  text = f.read()
+              # Match ## [1.1.0] section
+              pattern = r'## \[' + re.escape(ver) + r'\][\s\S]*?(?=\n## \[|\Z)'
+              m = re.search(pattern, text)
+              if m:
+                  notes = m.group(0).strip()
+          except Exception as e:
+              pass
+          with open('RELEASE_NOTES.md', 'w', encoding='utf-8') as out:
+              out.write(notes)
+          "
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Release ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: build/distributions/*.zip
+          draft: false
+          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') || contains(github.ref_name, 'rc') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
