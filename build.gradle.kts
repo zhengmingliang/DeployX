@@ -9,15 +9,30 @@ plugins {
 group = "com.alianga.idea.deploy"
 version = "1.1.0"
 
-// 本地 IDEA 安装路径（支持环境变量 IDEA_HOME 覆盖）
-val localIdeaDir = System.getenv("IDEA_HOME")?.let { File(it) }
-    ?: File("/home/zml/.local/share/JetBrains/Toolbox/apps/intellij-idea-ultimate")
-val hasLocalIdea = localIdeaDir.exists()
+// 本地 IDEA 安装路径探测（避免硬编码个人机器路径）：
+// 1. 环境变量 IDEA_HOME（推荐显式指定）
+// 2. gradle.properties 的 ideaHome 属性
+// 3. 常见 Toolbox 安装位置（Linux/macOS/Windows 通配）
+// 都未命中时回退到 CI 的 compile-libs + 官方 SDK 下载
+val localIdeaDir: File? = sequence {
+    yieldAll(generateSequence(0) { it + 1 }.take(1).map { System.getenv("IDEA_HOME") }.filterNotNull())
+    yield(providers.gradleProperty("ideaHome").orNull)
+}.filterNotNull().firstOrNull()?.let { File(it) }
+    ?: listOfNotNull(
+        File(System.getProperty("user.home"), ".local/share/JetBrains/Toolbox/apps"), // Linux Toolbox
+        File(System.getProperty("user.home"), "Library/Application Support/JetBrains/Toolbox/apps"), // macOS Toolbox
+        File(System.getProperty("user.home"), "AppData/Local/Programs"), // Windows Toolbox 根
+        File("C:/Program Files/JetBrains") // Windows 独立安装
+    ).filter { it.isDirectory }
+        .flatMap { dir -> dir.listFiles()?.toList().orEmpty() }
+        .filter { it.name.startsWith("intellij-idea") }
+        .maxByOrNull { it.lastModified() }
+val hasLocalIdea = localIdeaDir?.exists() == true
 
 // CloudTerminalRunner/CloudTerminalProcess 位于 terminal 插件的独立 module jar 中，
 // plugins.set 不会自动加入，这里手动补充（compileOnly：运行时由 IDE 的 terminal 插件提供）
 // 本地使用已安装文件，CI/无本地环境时使用 compile-libs 回退
-val terminalCloudJar = if (hasLocalIdea) {
+val terminalCloudJar = if (hasLocalIdea && localIdeaDir != null) {
     fileTree(localIdeaDir) {
         include("plugins/terminal/lib/**/intellij.terminal.cloud.jar")
         include("plugins/terminal/lib/intellij.terminal.cloud.jar")
@@ -56,7 +71,7 @@ tasks.test {
 }
 
 intellij {
-    if (hasLocalIdea) {
+    if (hasLocalIdea && localIdeaDir != null) {
         // 使用本地已安装的 IntelliJ IDEA（避免下载 ~700MB SDK）
         localPath.set(localIdeaDir.absolutePath)
     } else {
