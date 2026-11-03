@@ -30,18 +30,20 @@ import javax.crypto.spec.SecretKeySpec
  * - 内存中 ServerConfig.password 始终持有真实密码，调用方无感知
  */
 @Service
-class ConfigManager {
+class ConfigManager internal constructor(private val configDir: File) {
+
+    constructor() : this(File(System.getProperty("user.home"), ".deploy-x"))
+
+    private val serversFile = File(configDir, "servers.json")
+    private val mappingsFile = File(configDir, "mappings.json")
+    private val historyFile = File(configDir, "history.json")
+    private val rollbackHistoryFile = File(configDir, "rollback_history.json")
+    private val scriptsFile = File(configDir, "scripts.json")
+    /** 旧版密码备份仅在成功迁移到持久化 PasswordSafe 后删除。 */
+    private val passwordBackupFile = File(configDir, ".passwords.dat")
 
     companion object {
         private val LOG = Logger.getInstance(ConfigManager::class.java)
-        private val CONFIG_DIR = File(System.getProperty("user.home"), ".deploy-x")
-        private val SERVERS_FILE = File(CONFIG_DIR, "servers.json")
-        private val MAPPINGS_FILE = File(CONFIG_DIR, "mappings.json")
-        private val HISTORY_FILE = File(CONFIG_DIR, "history.json")
-        private val ROLLBACK_HISTORY_FILE = File(CONFIG_DIR, "rollback_history.json")
-        private val SCRIPTS_FILE = File(CONFIG_DIR, "scripts.json")
-        /** 加密的密码备份文件（已废弃：仅用于向 PasswordSafe 单向迁移，迁移后立即删除） */
-        private val PASSWORD_BACKUP_FILE = File(CONFIG_DIR, ".passwords.dat")
 
         /** PasswordSafe 服务名，用于区分不同凭据 */
         private const val PASSWORD_SERVICE_NAME = "DeployX.Server.password"
@@ -95,25 +97,25 @@ class ConfigManager {
                 null
             }
         }
+    }
 
-        /** 从旧版加密备份文件加载密码（仅用于单向迁移） */
-        private fun loadPasswordBackup(): Map<String, String> {
-            return try {
-                if (!PASSWORD_BACKUP_FILE.exists()) {
-                    emptyMap()
-                } else {
-                    val content = PASSWORD_BACKUP_FILE.readText()
-                    val decrypted = decrypt(content)
-                    if (decrypted != null) {
-                        GSON.fromJson(decrypted, object : TypeToken<Map<String, String>>() {}.type) ?: emptyMap()
-                    } else {
-                        emptyMap()
-                    }
-                }
-            } catch (e: Exception) {
-                LOG.warn("Failed to load legacy password backup", e)
+    /** 从旧版加密备份文件加载密码（仅用于单向迁移） */
+    private fun loadPasswordBackup(): Map<String, String> {
+        return try {
+            if (!passwordBackupFile.exists()) {
                 emptyMap()
+            } else {
+                val content = passwordBackupFile.readText()
+                val decrypted = decrypt(content)
+                if (decrypted != null) {
+                    GSON.fromJson(decrypted, object : TypeToken<Map<String, String>>() {}.type) ?: emptyMap()
+                } else {
+                    emptyMap()
+                }
             }
+        } catch (e: Exception) {
+            LOG.warn("Failed to load legacy password backup", e)
+            emptyMap()
         }
     }
 
@@ -126,24 +128,55 @@ class ConfigManager {
     }
 
     /**
-     * 单向兼容迁移：若存在旧版 .passwords.dat 文件，将其中的密码导入 PasswordSafe 后彻底删除该文件。
+     * 单向兼容迁移：全部密码写入持久化 PasswordSafe 后才删除旧备份。
+     * PasswordSafe 不可用、仅内存存储或任一密码保存失败时，保留备份以防凭据丢失。
      */
     private fun migrateLegacyPasswordBackup() {
-        if (!PASSWORD_BACKUP_FILE.exists()) return
+        if (!passwordBackupFile.exists()) return
         try {
             val backups = loadPasswordBackup()
-            if (backups.isNotEmpty()) {
-                LOG.info("Migrating ${backups.size} legacy passwords from .passwords.dat to PasswordSafe...")
-                backups.forEach { (serverId, pwd) ->
-                    savePasswordToKeychain(serverId, pwd)
-                    passwordCache[serverId] = pwd
+            if (backups.isEmpty()) {
+                LOG.warn("Legacy password backup is empty or unreadable; keeping ${passwordBackupFile.absolutePath}")
+                return
+            }
+
+            // 即使迁移失败，也让当前 IDE 会话继续使用旧密码。
+            passwordCache.putAll(backups)
+
+            val ps = passwordSafe
+            if (ps == null || ps.isMemoryOnly) {
+                LOG.warn("PasswordSafe is unavailable or memory-only; keeping legacy password backup to prevent credential loss")
+                return
+            }
+
+            LOG.info("Migrating ${backups.size} legacy passwords from .passwords.dat to PasswordSafe...")
+            val allSaved = backups.all { (serverId, legacyPassword) ->
+                val existingPassword = try {
+                    ps.getPassword(passwordAttributes(serverId))
+                } catch (e: Exception) {
+                    LOG.warn("Failed to check existing PasswordSafe credential for server $serverId", e)
+                    null
+                }
+                if (existingPassword != null) {
+                    // 凭据库中的新密码优先，避免残留旧备份在下次启动时覆盖用户修改。
+                    passwordCache[serverId] = existingPassword
+                    true
+                } else {
+                    savePasswordToKeychain(serverId, legacyPassword)
                 }
             }
-            if (PASSWORD_BACKUP_FILE.delete()) {
-                LOG.info("Legacy insecure .passwords.dat deleted successfully")
+            if (!allSaved) {
+                LOG.warn("Not all legacy passwords could be saved to PasswordSafe; keeping legacy password backup")
+                return
+            }
+
+            if (passwordBackupFile.delete()) {
+                LOG.info("Legacy insecure .passwords.dat deleted successfully after verified migration")
+            } else {
+                LOG.warn("Passwords migrated, but legacy password backup could not be deleted: ${passwordBackupFile.absolutePath}")
             }
         } catch (e: Exception) {
-            LOG.warn("Failed to migrate legacy password backup", e)
+            LOG.warn("Failed to migrate legacy password backup; keeping the backup file", e)
         }
     }
 
@@ -151,9 +184,9 @@ class ConfigManager {
      * 确保配置目录存在
      */
     private fun ensureConfigDir() {
-        if (!CONFIG_DIR.exists()) {
-            CONFIG_DIR.mkdirs()
-            LOG.info("Created config directory: ${CONFIG_DIR.absolutePath}")
+        if (!configDir.exists()) {
+            configDir.mkdirs()
+            LOG.info("Created config directory: ${configDir.absolutePath}")
         }
     }
 
@@ -208,15 +241,22 @@ class ConfigManager {
     }
 
     /**
-     * 保存密码到系统密钥链 (PasswordSafe)
+     * 保存密码到系统密钥链 (PasswordSafe)，返回是否成功写入。
      */
-    private fun savePasswordToKeychain(serverId: String, password: String) {
-        try {
-            val ps = passwordSafe ?: return
-            ps.setPassword(passwordAttributes(serverId), password)
-            LOG.debug("Password saved to PasswordSafe for server $serverId")
+    private fun savePasswordToKeychain(serverId: String, password: String): Boolean {
+        return try {
+            val ps = passwordSafe
+            if (ps == null) {
+                LOG.warn("PasswordSafe is unavailable; password for server $serverId is only cached in memory")
+                false
+            } else {
+                ps.setPassword(passwordAttributes(serverId), password)
+                LOG.debug("Password saved to PasswordSafe for server $serverId")
+                true
+            }
         } catch (e: Exception) {
             LOG.warn("Failed to save password to PasswordSafe for server $serverId", e)
+            false
         }
     }
 
@@ -261,10 +301,10 @@ class ConfigManager {
      * - 新版 JSON 中 password 为空，密码从 PasswordSafe 加载
      */
     fun loadServers(): List<ServerConfig> {
-        if (!SERVERS_FILE.exists()) return emptyList()
+        if (!serversFile.exists()) return emptyList()
         return try {
             val type = object : TypeToken<List<ServerConfig>>() {}.type
-            val rawList: List<ServerConfig> = GSON.fromJson(SERVERS_FILE.readText(), type) ?: emptyList()
+            val rawList: List<ServerConfig> = GSON.fromJson(serversFile.readText(), type) ?: emptyList()
 
             var needsMigration = false
             val result = rawList.map { server ->
@@ -311,7 +351,7 @@ class ConfigManager {
             }
             // 写入 JSON 时清空 password 字段（避免明文存储）
             val sanitized = servers.map { it.copy(password = "") }
-            SERVERS_FILE.writeText(GSON.toJson(sanitized))
+            serversFile.writeText(GSON.toJson(sanitized))
             LOG.info("Saved ${servers.size} servers to config")
         } catch (e: Exception) {
             LOG.error("Failed to save servers config", e)
@@ -324,10 +364,10 @@ class ConfigManager {
      * 读取所有映射配置
      */
     fun loadMappings(): List<MappingConfig> {
-        if (!MAPPINGS_FILE.exists()) return emptyList()
+        if (!mappingsFile.exists()) return emptyList()
         return try {
             val type = object : TypeToken<List<MappingConfig>>() {}.type
-            GSON.fromJson(MAPPINGS_FILE.readText(), type) ?: emptyList()
+            GSON.fromJson(mappingsFile.readText(), type) ?: emptyList()
         } catch (e: Exception) {
             LOG.warn("Failed to load mappings config", e)
             emptyList()
@@ -339,7 +379,7 @@ class ConfigManager {
      */
     fun saveMappings(mappings: List<MappingConfig>) {
         try {
-            MAPPINGS_FILE.writeText(GSON.toJson(mappings))
+            mappingsFile.writeText(GSON.toJson(mappings))
             LOG.info("Saved ${mappings.size} mappings to config")
         } catch (e: Exception) {
             LOG.error("Failed to save mappings config", e)
@@ -352,10 +392,10 @@ class ConfigManager {
      * 读取历史记录
      */
     fun loadHistory(): List<HistoryRecord> {
-        if (!HISTORY_FILE.exists()) return emptyList()
+        if (!historyFile.exists()) return emptyList()
         return try {
             val type = object : TypeToken<List<HistoryRecord>>() {}.type
-            GSON.fromJson(HISTORY_FILE.readText(), type) ?: emptyList()
+            GSON.fromJson(historyFile.readText(), type) ?: emptyList()
         } catch (e: Exception) {
             LOG.warn("Failed to load history", e)
             emptyList()
@@ -367,7 +407,7 @@ class ConfigManager {
      */
     fun saveHistory(records: List<HistoryRecord>) {
         try {
-            HISTORY_FILE.writeText(GSON.toJson(records))
+            historyFile.writeText(GSON.toJson(records))
             LOG.info("Saved ${records.size} history records")
         } catch (e: Exception) {
             LOG.error("Failed to save history", e)
@@ -380,10 +420,10 @@ class ConfigManager {
      * 读取回滚历史记录
      */
     fun loadRollbackHistory(): List<RollbackRecord> {
-        if (!ROLLBACK_HISTORY_FILE.exists()) return emptyList()
+        if (!rollbackHistoryFile.exists()) return emptyList()
         return try {
             val type = object : TypeToken<List<RollbackRecord>>() {}.type
-            GSON.fromJson(ROLLBACK_HISTORY_FILE.readText(), type) ?: emptyList()
+            GSON.fromJson(rollbackHistoryFile.readText(), type) ?: emptyList()
         } catch (e: Exception) {
             LOG.warn("Failed to load rollback history", e)
             emptyList()
@@ -395,7 +435,7 @@ class ConfigManager {
      */
     fun saveRollbackHistory(records: List<RollbackRecord>) {
         try {
-            ROLLBACK_HISTORY_FILE.writeText(GSON.toJson(records))
+            rollbackHistoryFile.writeText(GSON.toJson(records))
             LOG.info("Saved ${records.size} rollback records")
         } catch (e: Exception) {
             LOG.error("Failed to save rollback history", e)
@@ -408,10 +448,10 @@ class ConfigManager {
      * 读取所有脚本配置
      */
     fun loadScripts(): List<ScriptConfig> {
-        if (!SCRIPTS_FILE.exists()) return emptyList()
+        if (!scriptsFile.exists()) return emptyList()
         return try {
             val type = object : TypeToken<List<ScriptConfig>>() {}.type
-            GSON.fromJson(SCRIPTS_FILE.readText(), type) ?: emptyList()
+            GSON.fromJson(scriptsFile.readText(), type) ?: emptyList()
         } catch (e: Exception) {
             LOG.warn("Failed to load scripts config", e)
             emptyList()
@@ -423,7 +463,7 @@ class ConfigManager {
      */
     fun saveScripts(scripts: List<ScriptConfig>) {
         try {
-            SCRIPTS_FILE.writeText(GSON.toJson(scripts))
+            scriptsFile.writeText(GSON.toJson(scripts))
             LOG.info("Saved ${scripts.size} scripts to config")
         } catch (e: Exception) {
             LOG.error("Failed to save scripts config", e)
@@ -433,5 +473,5 @@ class ConfigManager {
     /**
      * 获取配置目录路径
      */
-    fun getConfigDir(): String = CONFIG_DIR.absolutePath
+    fun getConfigDir(): String = configDir.absolutePath
 }
