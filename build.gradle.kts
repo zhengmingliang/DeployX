@@ -102,7 +102,7 @@ kotlin {
 tasks {
     patchPluginXml {
         sinceBuild.set("233.8")
-        untilBuild.set("262.*") // 兼容性范围：2023.3.8 - 2026.2
+        untilBuild.set("263.*") // 兼容性范围：2023.3.8 - 2026.3
         changeNotes.set(
             runCatching {
                 val fullText = File(projectDir, "src/main/resources/changelog.html").readText()
