@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.alianga.idea.deploy"
-version = "1.1.1"
+version = "1.1.2"
 
 // 本地 IDEA 安装路径探测（避免硬编码个人机器路径）：
 // 1. 环境变量 IDEA_HOME（推荐显式指定）
