@@ -23,5 +23,8 @@ data class RollbackResult(
     val logs: List<String> = emptyList(),
 
     /** 回滚报告文本 */
-    val reportText: String = ""
+    val reportText: String = "",
+
+    /** 1.1.3 2.4：还原已成功但后置命令失败（终态为部分成功，UI 需显式提示） */
+    val postCommandFailed: Boolean = false
 )

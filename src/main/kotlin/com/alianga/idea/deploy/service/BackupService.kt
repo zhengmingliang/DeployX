@@ -212,19 +212,9 @@ object BackupService {
 
     /**
      * 按扩展名判断归档类型对应的解压命令（null 表示不支持）。
-     * 服务端常见 .tar.gz/.tgz/.tar 一并支持，不只取决于远端是否安装 unzip。
+     * 1.1.3 2.4：与回滚列表/恢复共用 ArchiveDescriptor，服务端常见 .tar.gz/.tgz/.tar 一并支持。
      */
-    fun archiveCommandFor(path: String): String? {
-        val lower = path.lowercase()
-        return when {
-            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> "tar -xzf"
-            lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") -> "tar -xjf"
-            lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> "tar -xJf"
-            lower.endsWith(".tar") -> "tar -xf"
-            lower.endsWith(".zip") -> "unzip -o"
-            else -> null
-        }
-    }
+    fun archiveCommandFor(path: String): String? = ArchiveDescriptor.of(path)?.extractCommand
 
     /**
      * 执行解压（1.1.1：按扩展名选择 unzip/tar，不再一侟 unzip，误解压 .jar 等会直接报清晰错误）

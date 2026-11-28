@@ -223,20 +223,30 @@ class RollbackService {
                     )
                 } else {
                     log(DeployXBundle.message("rollback.log.extractSuccess"))
-                    // 1.1.1：回滚后执行上传后命令（可选；失败只记录日志，不影响已完成的还原）
+                    // 1.1.1：回滚后执行上传后命令（可选）
+                    // 1.1.3 2.4：后置命令失败 → 终态 PARTIAL_SUCCESS，不再误报全成功
+                    var postFailed = false
                     if (options.runPostCommand && record.postCommand.isNotBlank()) {
                         val cmd = RollbackCommands.postCommand(record.targetPath, record.postCommand)
                         log("$ $cmd")
                         val r = connection.executeCommand(cmd)
                         postRan = true
-                        log(if (r.success) r.output.trim() else DeployXBundle.message("rollback.error.postFailed", r.error ?: r.output))
+                        if (r.success) {
+                            log(r.output.trim())
+                        } else {
+                            postFailed = true
+                            log(DeployXBundle.message("rollback.error.postFailed", r.error ?: r.output))
+                        }
                     }
                     progressCallback?.invoke(90, DeployXBundle.message("rollback.progress.recording"))
 
                     val duration = System.currentTimeMillis() - startTime
+                    val finalStatus =
+                        if (postFailed) HistoryRecord.OperationStatus.PARTIAL_SUCCESS
+                        else HistoryRecord.OperationStatus.SUCCESS
 
                     // 6. 生成报告
-                    val report = generateRollbackReport(record, server, fileList, duration, logs)
+                    val report = generateRollbackReport(record, server, fileList, duration, logs, finalStatus)
 
                     // 7. 记录回滚历史
                     val rollbackRecord = RollbackRecord(
@@ -247,12 +257,12 @@ class RollbackService {
                         remoteTargetPath = record.targetPath,
                         backupFileUsed = record.backupFilePath,
                         rolledBackFiles = fileList,
-                        status = HistoryRecord.OperationStatus.SUCCESS,
+                        status = finalStatus,
                         duration = duration,
                         reportText = report
                     )
                     HistoryManager.getInstance().addRollbackRecord(rollbackRecord)
-                    addHistory(HistoryRecord.OperationStatus.SUCCESS, report)
+                    addHistory(finalStatus, report)
 
                     progressCallback?.invoke(100, DeployXBundle.message("rollback.progress.completed"))
                     log(DeployXBundle.message("rollback.log.completed", duration))
@@ -263,7 +273,8 @@ class RollbackService {
                         rolledBackFiles = fileList,
                         duration = duration,
                         logs = logs,
-                        reportText = report
+                        reportText = report,
+                        postCommandFailed = postFailed
                     )
                 }
             }
@@ -282,14 +293,15 @@ class RollbackService {
     }
 
     /**
-     * 生成回滚报告
+     * 生成回滚报告（1.1.3 2.4：状态按实际终态渲染，不再硬编码"成功"）
      */
     private fun generateRollbackReport(
         record: HistoryRecord,
         server: com.alianga.idea.deploy.model.ServerConfig,
         fileList: List<String>,
         duration: Long,
-        logs: List<String>
+        logs: List<String>,
+        status: HistoryRecord.OperationStatus
     ): String {
         val output = StringBuilder()
         output.append("# ").append(DeployXBundle.message("rollback.report.title")).append("\n\n")
@@ -298,7 +310,13 @@ class RollbackService {
         output.append("- **").append(DeployXBundle.message("rollback.report.operationType")).append("**: ROLLBACK\n")
         output.append("- **").append(DeployXBundle.message("rollback.report.executionTime")).append("**: ").append(record.formattedDate).append("\n")
         output.append("- **").append(DeployXBundle.message("rollback.report.duration")).append("**: ").append("${duration}ms\n")
-        output.append("- **").append(DeployXBundle.message("rollback.report.status")).append("**: ✅ ").append(DeployXBundle.message("rollback.report.statusSuccess")).append("\n\n")
+        val statusText = when (status) {
+            HistoryRecord.OperationStatus.SUCCESS -> "✅ ${DeployXBundle.message("rollback.report.statusSuccess")}"
+            HistoryRecord.OperationStatus.PARTIAL_SUCCESS -> "◐ ${DeployXBundle.message("toolwindow.history.detail.statusPartial")}"
+            HistoryRecord.OperationStatus.FAILED -> "❌ ${DeployXBundle.message("rollback.report.statusFailed")}"
+            HistoryRecord.OperationStatus.CANCELLED -> "⊘ ${DeployXBundle.message("toolwindow.history.detail.statusCancelled")}"
+        }
+        output.append("- **").append(DeployXBundle.message("rollback.report.status")).append("**: ").append(statusText).append("\n\n")
 
         output.append("## ").append(DeployXBundle.message("rollback.report.details")).append("\n\n")
         output.append("- **").append(DeployXBundle.message("rollback.report.sourceDeploy")).append("**: ").append(record.id).append("\n")

@@ -34,15 +34,9 @@ object RollbackCommands {
     internal fun extractionTarget(targetPath: String): String =
         if (isFilePathTarget(targetPath)) targetPath.trimEnd('/').substringBeforeLast('/', targetPath) else targetPath
 
-    /** 按备份文件扩展名选择解压命令（null 表示不支持该格式） */
-    internal fun extractCommandFor(backupFile: String): String? = when {
-        backupFile.lowercase().endsWith(".zip") -> "unzip -o"
-        backupFile.lowercase().endsWith(".tar.gz") || backupFile.lowercase().endsWith(".tgz") -> "tar -xzf"
-        backupFile.lowercase().endsWith(".tar.bz2") || backupFile.lowercase().endsWith(".tbz2") -> "tar -xjf"
-        backupFile.lowercase().endsWith(".tar.xz") || backupFile.lowercase().endsWith(".txz") -> "tar -xJf"
-        backupFile.lowercase().endsWith(".tar") -> "tar -xf"
-        else -> null
-    }
+    /** 按备份文件扩展名选择解压命令（1.1.3 2.4：与列表/预览共用 ArchiveDescriptor；null 表示不支持该格式） */
+    internal fun extractCommandFor(backupFile: String): String? =
+        ArchiveDescriptor.of(backupFile)?.extractCommand
 
     /**
      * 还原命令：按备份文件扩展名分流（.zip 走 unzip -o，tar 系列走 tar -x*），
@@ -58,12 +52,17 @@ object RollbackCommands {
     }
 
     /**
-     * 列出备份文件内容的命令（按扩展名分流；zip 用 unzip -l，其余用 tar -t）。
+     * 列出备份文件内容的命令（1.1.3 2.4：与恢复命令共用 ArchiveDescriptor，
+     * zip 用 unzip -l，tar.gz/tgz/tar.bz2/tar.xz/tar 各用对应 -t 变体）。
      * 由 [RollbackService] 在远程执行。
      */
-    fun listCommand(backupFile: String): String = when (extractCommandFor(backupFile)) {
-        "unzip -o" -> "unzip -l '${esc(backupFile)}' 2>/dev/null"
-        else -> "tar -tzf '${esc(backupFile)}' 2>/dev/null"
+    fun listCommand(backupFile: String): String {
+        val quoted = "'${esc(backupFile)}'"
+        return when (val desc = ArchiveDescriptor.of(backupFile)) {
+            ArchiveDescriptor.ZIP -> "unzip -l $quoted 2>/dev/null"
+            null -> "tar -tzf $quoted 2>/dev/null"
+            else -> "${desc.listCommand} $quoted 2>/dev/null"
+        }
     }
 
     /** 备份当前状态：放在原备份文件同目录，文件名 rollback-pre-<时间戳>.tar.gz */
