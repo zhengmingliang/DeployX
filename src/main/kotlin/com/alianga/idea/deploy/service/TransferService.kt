@@ -31,6 +31,8 @@ class TransferService {
         private val LOG = Logger.getInstance(TransferService::class.java)
         private const val MAX_RETRIES = 3
         private const val RETRY_DELAY_MS = 2000L
+        /** 1.1.3 6.3：指数退避的上限（毫秒） */
+        private const val MAX_RETRY_DELAY_MS = 30_000L
 
         fun getInstance(): TransferService =
             ApplicationManager.getApplication().getService(TransferService::class.java)
@@ -196,46 +198,36 @@ class TransferService {
     ): SyncResult {
         var result = block()
         var attempt = 1
-        while (!result.success && attempt < MAX_RETRIES && isRetriable(result)) {
-            // 重试前检查取消状态
-            if (cancelToken?.isCancelled() == true) {
-                throw DeployCancelledException()
-            }
+        while (!result.success && attempt < MAX_RETRIES) {
+            // 1.1.3 6.3：重试决策基于错误分类（不依赖 UI 语言）
+            val kind = TransferErrorKind.classify(errorText = result.error)
+            if (!kind.retriable) break
+            // 取消可打断退避：指数退避 + jitter，逐 100ms 检查取消令牌
+            backoffWithCancellation(attempt, cancelToken)
             attempt++
             logCallback?.invoke(DeployXBundle.message("transfer.retry.attempt", attempt))
-            Thread.sleep(RETRY_DELAY_MS)
             result = block()
         }
         return if (result.attempts == 1 && attempt > 1) result.copy(attempts = attempt) else result
     }
 
     /**
-     * 判断失败是否可重试。
-     * - rsync exit code 12（连接中断）、255（SSH 错误）可重试
-     * - SFTP 连接异常（error 含 "connect" / "session" / "timeout"）可重试
-     * - 认证失败（Permission denied）、路径不存在等不可重试
-     * - 用户终止不可重试（由 [withRetry] 提前抛出，不会进入此方法）
+     * 1.1.3 6.3：指数退避 + 随机抖动，等待期间逐 100ms 响应取消令牌
+     * （此前固定 Thread.sleep 期间取消无效，且可能与内层建连重试叠加放大等待）。
+     * internal：供取消打断语义的单测直接验证。
      */
-    private fun isRetriable(result: SyncResult): Boolean {
-        val error = result.error ?: return false
-        // 认证失败不重试
-        if (error.contains("Permission denied", ignoreCase = true) ||
-            error.contains("Auth fail", ignoreCase = true)) return false
-        // 本地路径不存在不重试
-        if (error.contains("not found", ignoreCase = true) ||
-            error.contains("不存在", ignoreCase = true)) return false
-        // 用户终止不重试
-        if (error.contains("cancelled", ignoreCase = true) ||
-            error.contains("终止", ignoreCase = true)) return false
-        // rsync exit code 12 / 255 可重试
-        if (error.contains("code 12") || error.contains("code 255")) return true
-        // SFTP 连接/会话/超时异常可重试
-        if (error.contains("connect", ignoreCase = true) ||
-            error.contains("session", ignoreCase = true) ||
-            error.contains("timeout", ignoreCase = true) ||
-            error.contains("reset", ignoreCase = true) ||
-            error.contains("broken pipe", ignoreCase = true)) return true
-        return false
+    internal fun backoffWithCancellation(attempt: Int, cancelToken: DeployCancelToken?) {
+        cancelToken?.throwIfCancelled()
+        val base = RETRY_DELAY_MS * (1L shl (attempt - 1).coerceAtMost(4))
+        val jitter = (base * 0.25 * Math.random()).toLong()
+        val total = (base + jitter).coerceAtMost(MAX_RETRY_DELAY_MS)
+        val deadline = System.currentTimeMillis() + total
+        while (System.currentTimeMillis() < deadline) {
+            cancelToken?.throwIfCancelled()
+            val slice = minOf(100L, deadline - System.currentTimeMillis())
+            if (slice > 0) Thread.sleep(slice)
+        }
+        cancelToken?.throwIfCancelled()
     }
 
     fun canPreviewWithRsync(): Boolean = RsyncWrapper.isRsyncAvailable()

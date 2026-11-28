@@ -314,15 +314,19 @@ class RemoteFileBrowserService : Disposable {
             dirCache.clear()
         }
 
-        /** 带一次重连重试的 SFTP 操作包装。 */
+        /** 带一次重连重试的 SFTP 操作包装（1.1.3 6.3：仅网络类错误重连，非幂等错误不自动重放）。 */
         private inline fun <T> withRetry(op: () -> T): T {
             try {
                 return op()
             } catch (e: Exception) {
-                // JSch 协议异常（SftpException/JSchException，继承自 Exception 而非 IOException）
-                // 与 IO 异常一样可能是连接中断导致，统一走重连重试；ProcessCanceledException 等
-                // 用户取消信号原样上抛，不重试。
+                // 用户取消信号原样上抛，不重试
                 if (e is ProcessCanceledException) throw e
+                // 1.1.3 6.3：重试决策基于错误分类——仅网络类错误允许重连重试；
+                // 权限/认证/不存在/磁盘满/未识别错误直接上抛，不做统一重放
+                val kind = com.alianga.idea.deploy.service.TransferErrorKind.classify(
+                    errorText = e.message, exceptionClass = e.javaClass.simpleName
+                )
+                if (!kind.retriable) throw e
                 LOG.info("SFTP error, reconnecting to ${server.displayAddress}: ${e.message}")
                 forceDisconnect()
                 if (!ensureConnected()) throw e
@@ -441,12 +445,27 @@ class RemoteFileBrowserService : Disposable {
 
         /**
          * 将文本内容写回远程文件（覆盖写入，UTF-8）。
+         *
+         * 1.1.3 6.3：临时名 + 操作 ID 幂等写——先写 `<name>.deployx-tmp-<opId>`，
+         * 再用 rename 原子替换目标（服务器支持 posix-rename 扩展时可覆盖已存在目标），
+         * 避免重试/中断时目标文件处于半写入状态。
          */
         fun writeFileText(path: String, content: String) = withRetry {
             if (!ensureConnected()) throw IOException("SFTP channel not connected")
             val ch = channel ?: throw IOException("SFTP channel is null")
             val bytes = content.toByteArray(Charsets.UTF_8)
-            ch.put(ByteArrayInputStream(bytes), path)
+            val opId = java.util.UUID.randomUUID().toString().substring(0, 8)
+            val tmpPath = "$path.deployx-tmp-$opId"
+            ch.put(java.io.ByteArrayInputStream(bytes), tmpPath)
+            try {
+                ch.rename(tmpPath, path)
+            } catch (e: Exception) {
+                // 服务器不支持覆盖式 rename（无 posix-rename 扩展）：退化为
+                // 先写目标（覆盖，幂等）再清理临时文件，不比旧行为差
+                runCatching { ch.put(java.io.ByteArrayInputStream(bytes), path) }
+                    .onFailure { throw e }
+                runCatching { ch.rm(tmpPath) }
+            }
         }
 
         /**
