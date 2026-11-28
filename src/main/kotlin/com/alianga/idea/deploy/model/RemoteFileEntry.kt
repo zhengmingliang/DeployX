@@ -27,12 +27,13 @@ data class RemoteFileEntry(
     val displaySize: String
         get() = if (isDirectory) "-" else formatSize(size)
 
-    /** 人类可读的修改时间，无时间戳则显示 "-" */
+    /** 人类可读的修改时间，无时间戳则显示 "-"（1.1.3 5.2：DateTimeFormatter 线程安全） */
     val displayModified: String
-        get() = if (modifiedTime <= 0L) "-" else DATE_FORMAT.format(Date(modifiedTime))
+        get() = if (modifiedTime <= 0L) "-" else DATE_FORMAT.format(java.time.Instant.ofEpochMilli(modifiedTime))
 
     companion object {
-        private val DATE_FORMAT = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        private val DATE_FORMAT = java.time.format.DateTimeFormatter
+            .ofPattern("yyyy-MM-dd HH:mm").withZone(java.time.ZoneId.systemDefault())
 
         /** 将字节数格式化为带单位的可读字符串 */
         fun formatSize(bytes: Long): String {

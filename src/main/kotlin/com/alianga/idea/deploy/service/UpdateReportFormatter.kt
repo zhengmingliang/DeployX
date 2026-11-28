@@ -2,19 +2,20 @@ package com.alianga.idea.deploy.service
 
 import com.alianga.idea.deploy.DeployXBundle
 import com.alianga.idea.deploy.model.UpdateReport
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 /**
  * 更新报告 Markdown 格式化器 - 优化版
+ * （1.1.3 5.2：DateTimeFormatter 线程安全，替代共享 SimpleDateFormat）
  */
 object UpdateReportFormatter {
 
-    private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+    private val timeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
 
     fun format(report: UpdateReport): String {
-        val time = timeFormat.format(Date(report.timestamp))
+        val time = timeFormat.format(Instant.ofEpochMilli(report.timestamp))
         val status = if (report.success) DeployXBundle.message("report.status.success") else DeployXBundle.message("report.status.failed")
         val operation = when (report.operationType) {
             "DEPLOY" -> DeployXBundle.message("report.operation.deploy")

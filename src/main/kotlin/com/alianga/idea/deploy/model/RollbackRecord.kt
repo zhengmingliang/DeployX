@@ -59,16 +59,18 @@ data class RollbackRecord(
     val reportText: String = ""
 ) {
     val formattedTime: String
-        get() {
-            val sdf = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-            return sdf.format(Date(timestamp))
-        }
+        get() = TIME_FORMAT.format(java.time.Instant.ofEpochMilli(timestamp))
 
     val formattedDate: String
-        get() {
-            val sdf = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
-            return sdf.format(Date(timestamp))
-        }
+        get() = DATE_TIME_FORMAT.format(java.time.Instant.ofEpochMilli(timestamp))
+
+    companion object {
+        // 1.1.3 5.2：DateTimeFormatter 线程安全，替代每次调用新建 SimpleDateFormat
+        private val TIME_FORMAT = java.time.format.DateTimeFormatter
+            .ofPattern("HH:mm:ss").withZone(java.time.ZoneId.systemDefault())
+        private val DATE_TIME_FORMAT = java.time.format.DateTimeFormatter
+            .ofPattern("MM-dd HH:mm:ss").withZone(java.time.ZoneId.systemDefault())
+    }
 
     val formattedDuration: String
         get() {
