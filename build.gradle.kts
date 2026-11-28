@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.alianga.idea.deploy"
-version = "1.1.2"
+version = "1.1.3"
 
 // 本地 IDEA 安装路径探测（避免硬编码个人机器路径）：
 // 1. 环境变量 IDEA_HOME（推荐显式指定）
@@ -148,5 +148,48 @@ tasks {
 
     wrapper {
         gradleVersion = "8.4"
+    }
+}
+
+// 1.1.3（8.1）：Plugin Verifier 对最低支持版本做二进制兼容验证矩阵
+// 三个验证 IDE 缓存位于 ~/.cache/pluginVerifier/ides/（IU-2024.1.7 / 2024.2.6 / 2024.3.7.1）
+tasks.register("verifyPluginMatrix") {
+    group = "verification"
+    description = "Runs verifyPlugin against the cached 2024.1/2024.2/2024.3 IDEs (local verification matrix)"
+    doLast {
+        val userHome = System.getProperty("user.home")
+        val projectHome = System.getProperty("deployx.project.dir") ?: userHome + "/work/DeployX"
+        val idesDir = File(userHome, ".cache/pluginVerifier/ides")
+        val ides = listOf("IU-2024.1.7", "IU-2024.2.6", "IU-2024.3.7.1").mapNotNull { v ->
+            File(idesDir, v).takeIf { it.exists() }
+        }
+        if (ides.isEmpty()) {
+            println("verifyPluginMatrix: cached 2024 IDEs not found; run verifyPlugin (default) instead")
+            return@doLast
+        }
+        val distDir = File(projectHome, "build/distributions")
+        val pluginZip = distDir.listFiles { f -> f.name.endsWith(".zip") }?.maxByOrNull { it.lastModified() }
+        if (pluginZip == null) {
+            println("verifyPluginMatrix: no plugin zip in build/distributions - run buildPlugin first")
+            return@doLast
+        }
+        val verifierJar = File(userHome, ".gradle/caches/modules-2/files-2.1/org.jetbrains.intellij.plugins/verifier-cli")
+            .walkTopDown().filter { it.name.matches(Regex("verifier-cli-.*-all[.]jar")) }.firstOrNull()
+        if (verifierJar == null) {
+            println("verifyPluginMatrix: verifier-cli jar not found in gradle cache")
+            return@doLast
+        }
+        var failed = false
+        ides.forEach { ide ->
+            println("verifyPluginMatrix: verifying ${pluginZip.name} against ${ide.name}...")
+            val proc = ProcessBuilder("java", "-jar", verifierJar.absolutePath,
+                "check-plugin", pluginZip.absolutePath, ide.absolutePath).inheritIO().start()
+            if (proc.waitFor() != 0) failed = true
+        }
+        if (failed) {
+            println("verifyPluginMatrix: FAILED (see verifier output above)")
+        } else {
+            println("verifyPluginMatrix: all cached 2024 IDEs verified")
+        }
     }
 }

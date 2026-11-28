@@ -1,5 +1,69 @@
 # DeployX Changelog
 
+## [1.1.3] - 2026-11-29
+
+> 结果可信与部署闭环专项：按 `docs/1.1.3-预计增强.md` 实施第一阶段/第二阶段能力——失败/取消绝不假成功、配置与凭据不静默丢失、预检前移失败、主机指纹信任链、统一终态历史与三级进度、计划快照与预演、一键诊断包。测试 283 个全绿，Plugin Verifier 2024.1/2024.2/2024.3/2026.x 验证通过。
+
+### ✅ 结果可信（错误绝不显示成功）
+- **前后置命令失败语义**（2.1）：新增 `CommandFailurePolicy`（默认 FAIL/可选 WARN）。FAIL 下前置命令失败**立即中止部署**（备份/上传不再执行）、后置命令失败计入整体失败；旧 JSON 缺省自动 FAIL，未知值不放宽
+- **统一终态历史**（2.2）：部署/上传/拉取每组经唯一 `finalizeGroup` 出口写入恰好一条终态历史；新增 **PARTIAL_SUCCESS** 状态（文件已生效但解压/后置失败，◐ 图标，归入"失败"过滤）；取消写 CANCELLED、异常写 FAILED，worker 异常不再被吞掉
+- **备份 fail-closed**（2.3）：备份源存在性检查三态判定（EXISTS/NOT_FOUND/CHECK_FAILED）——连接中断/超时/shell 错误不再被当成"首次部署"跳过备份；`mkdir -p` 结果强制检查
+- **SFTP 失败聚合**（6.4）：单文件 put/下载失败按路径+原因聚合，任一失败整体失败（不再 WARN 后假成功）；批量 worker 改 Future.get 收集终态
+- **RSYNC_ONLY 严格契约**（6.5）：rsync 不可用时硬失败并给出修复动作，不再静默降级 SFTP
+- **错误码重试**（6.3）：`TransferErrorKind` 八类分类（结构化退出码/异常优先，中英文文本兜底）；仅 NETWORK/TIMEOUT 可重试，指数退避+抖动、逐 100ms 响应取消；远程浏览器不再对非幂等操作统一重放
+
+### 🛡 数据与凭据安全
+- **配置原子写**（6.1）：六类 JSON 全部 fsync+原子 rename，替换前保留 `.bak`；损坏文件进入**写保护**（自动保存拒绝覆盖）+ IDE 通知一键从备份恢复；新增结构化 `LoadResult`
+- **凭据持久化反馈**（6.2）：`savePassword` 返回结构化结果（PERSISTED/MEMORY_ONLY/FAILED）；保存服务器时未持久化的凭据弹通知——"保存成功"不再等于"已持久化"；passwordCache 改 ConcurrentHashMap
+- **rsync 下载强制校验**（8.3）：GitHub 源固定 v0.1.3 + 官方 SHA-256（实测核对）；无哈希源拒绝安装；zip-slip 防护升级目录边界判断；先校验暂存再替换旧安装
+- **SSH 主机指纹信任链**（6.6）：ACCEPT_NEW（默认，首次记录变化阻断）/ STRICT / NO 三模式 + 服务器固定 SHA-256 指纹 + `~/.deploy-x/ssh_known_hosts.json` 信任库 + known_hosts 导入；JSch 与 rsync 同策略；指纹变化给出 MITM 警告
+
+### 🔍 失败前移与部署闭环
+- **统一预检 PreflightService**（3.1）：写操作前零变更检查（本地路径/目标与备份目录权限/磁盘空间/远程工具/归档格式/排除规则/同目标锁/传输模式），全部只读且单条复合命令；阻断错误写 FAILED 终态
+- **完整部署预演**（3.2）：`previewDeployPlan` 与真实执行共用状态机计划——服务器/后端/步骤链/备份源→目的地/解压命令/前后置命令/文件清单，严格零写操作；部署按钮新增预演下拉动作
+- **自动补偿**（3.3）：解压/后置失败或上传后取消时（可选配置）立即用本次部署备份恢复服务器；补偿结果写入步骤链，失败升级提示
+- **releaseId 与计划快照**（3.5）：每次部署固化映射/命令/路径/文件清单 SHA-256（上限 200），历史详情显示发布标识——映射被改后仍可审计当时配置
+
+### 📊 可观测性
+- **三级进度视图**（4.1）：TaskEvent 总任务-服务器-阶段事件总线；每服务器一行阶段符号 + 上传实时字节；失败/取消不显示 100%；聚合规则明确
+- **报告绑定任务 ID** + 失败通知结构化「原因→建议修复」（按错误分类，中英文同判定）+ 查看日志快捷入口（4.4）
+- **runId JSONL 运行事件**（7.1）：`~/.deploy-x/runs/events.jsonl` 异步落盘，轮转 5×10MB 硬上限；按 runId 检索目标/阶段/终态
+- **可靠性统计**（7.3）：成功率/阶段平均耗时/后端分布/错误码 TopN/重试次数本地聚合
+- **一键诊断包**（7.4）：设置页导出脱敏 ZIP（版本/传输模式/配置结构不含密码私钥/最近事件/统计），导出前可预览清单；SecretRedactor 增强 JSON 引号键脱敏
+
+### ⚡ 性能
+- **rsync 统一读循环**（5.4）：独立读取线程+100ms 轮询（无输出挂起时取消依然生效）；SFTP 分块传输逐块取消+真实字节进度；远程编辑器先 stat 再限流读取
+- **UI 批量节流**（5.1）：日志合并队列（80ms 批量追加）+ 进度最新值队列，高频事件不再逐次打 EDT
+- **历史防抖落盘**（5.2）：记录锁内零磁盘 IO，1.5s 防抖合并写盘，shutdown hook 兜底刷写；全库共享 SimpleDateFormat → 线程安全 DateTimeFormatter
+
+### 🧩 结构与平台
+- **部署状态机**（9.1）：DeploymentStep/StepResult/DeploymentPlan + 终态推导规则唯一化（单路径=批量）
+- **环境配置模型**（3.4）：EnvironmentProfile 继承/变量覆盖/服务器集合/生产确认门 + environments.json 存储与解析 API
+- **能力矩阵**（8.4）：远端 shell 探测（无 bash 回退 `sh -c`）；加密私钥 passphrase（PasswordSafe）；ProxyJump（rsync 路径）
+- **版本化 Schema**（9.4）：配置文件 `{"schemaVersion":1,"items":[...]}` 包装（旧裸数组可读自动迁移）；记录 ID 全面 UUID（8000 并发唯一）
+- **构建链**（8.1）：CI 新增 verify.yml（JDK17 对齐 + test/buildPlugin/verifyPlugin）；本地 verifyPluginMatrix 任务对 2024.1/2024.2/2024.3 三 IDE 验证
+- **结构拆分**（9.2）：DeployHistoryWriter 从 DeployService 拆出（历史写入单一路径）；4 份 rsync 读循环归一 runRsyncProcess
+
+### 🐛 其他修复
+- 终端会话创建失败真实反馈并释放 SSH 连接；初始 cd 直接写 shell channel（删除 sleep(600)）（8.2）
+- resize 反射死代码移除（resize 由 SshTtyConnector.resize 真实实现）
+- 回滚清单命令按格式分流（tar.bz2/xz/tar 此前必然列表失败）；回滚后置失败 PARTIAL_SUCCESS（2.4）
+- rsync 参数统一构造 RsyncArgumentsBuilder（compress 配置生效、out-format 恒在、引号词法解析）（2.5）
+- 远程路径选择器目录清单 INFO→DEBUG 且脱敏；命令日志统一 SecretRedactor（7.2）
+
+### ⚠️ 行为变更（兼容性说明）
+- 前置/后置命令失败默认**中止/计入失败**（1.1.2 及之前仅警告继续）；需要旧行为请在映射中勾选"仅警告并继续"
+- RSYNC_ONLY 在 rsync 不可用时**不再降级 SFTP**（硬失败）；需要降级请切换 AUTO
+- `~/.deploy-x/*.json` 首次保存后变为 `{"schemaVersion":1,"items":[...]}` 包装格式（旧格式可读，回滚到 1.1.2 需手工展开）
+- 备份文件名加入任务 ID 后缀（`前缀_bak_时间戳_任务id`），清理前缀匹配已兼容
+
+### 📋 已知事项（后续版本）
+- IntelliJ Platform Gradle Plugin 1.x → 2.x 迁移（1.x 对 242+ 构建仅警告；verifyPlugin 当前全部通过，迁移安排在 1.1.4）
+- FileSyncToolWindowPanel（2700+ 行 UI）进一步拆分（1.1.4）
+- 环境配置 UI 管理界面、波次发布、Git 变更集部署（1.1.4+）
+
+---
+
 ## [1.1.1] - 2026-11-02
 
 > 安全加固与稳定性专项：全面代码审查后的 16 项整改（P0×6 / P1×6 / P2×4），另含 GitHub Actions 自动发布工作流。
