@@ -69,6 +69,20 @@ class HistoryDetailDialog(
         addRow(panel, DeployXBundle.message("toolwindow.history.detail.time", record.formattedDate), gridy++)
         addRow(panel, DeployXBundle.message("toolwindow.history.detail.operation", record.type.value.uppercase()), gridy++)
         addRow(panel, DeployXBundle.message("toolwindow.history.detail.status", statusText), gridy++)
+        // 1.1.3 3.5：计划快照（映射被修改/删除后仍显示部署时刻的配置与文件清单）
+        record.planSnapshot?.let { snap ->
+            addRow(panel, DeployXBundle.message("toolwindow.history.detail.release", snap.releaseId), gridy++)
+            addRow(
+                panel,
+                DeployXBundle.message(
+                    "toolwindow.history.detail.snapshotSummary",
+                    snap.serverAddress,
+                    snap.mappingName.ifBlank { "-" },
+                    snap.fileManifest.size
+                ),
+                gridy++
+            )
+        }
         addRow(panel, DeployXBundle.message("toolwindow.history.detail.server",
             record.serverName.ifBlank { record.serverId }, record.serverAddress.ifBlank { "-" }), gridy++)
         // PULL 方向相反：远程 -> 本地

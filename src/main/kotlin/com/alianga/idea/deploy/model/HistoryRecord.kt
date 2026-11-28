@@ -105,7 +105,15 @@ data class HistoryRecord(
 
     /** 1.1.1：脚本记录的脚本 id（旧记录为空，回退按脚本名匹配） */
     @SerializedName("script_id")
-    val scriptId: String = ""
+    val scriptId: String = "",
+
+    /** 1.1.3 3.5：发布标识（每次部署任务唯一；旧记录为空） */
+    @SerializedName("release_id")
+    val releaseId: String = "",
+
+    /** 1.1.3 3.5：计划快照（当时的映射/命令/路径/文件清单 SHA-256；旧记录为 null） */
+    @SerializedName("plan_snapshot")
+    val planSnapshot: PlanSnapshot? = null
 ) {
     enum class OperationType(val value: String) {
         @SerializedName("sync")

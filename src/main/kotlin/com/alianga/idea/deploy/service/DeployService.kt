@@ -192,7 +192,18 @@ class DeployService {
             // 1.1.3 4.2：释放同目标锁（未获取过为 no-op）
             if (uploadLockAcquired) PreflightService.TargetLocks.release(uploadLockKey)
             if (!dryRun) {
-                saveUploadGroupHistory(key, groupItems, result, duration, status, steps)
+                // 1.1.3 3.5：UPLOAD 计划快照
+                val snapshot = buildSnapshot(
+                    releaseId = java.util.UUID.randomUUID().toString(), type = "UPLOAD",
+                    server = server, serverId = key.serverId,
+                    sourcePath = key.sourceBaseDir, targetPath = key.remoteBaseDir,
+                    mappingId = key.mappingId, mappingName = mappingNameOf(key.mappingId),
+                    backupDir = "", backupSource = "", unzipDest = "",
+                    preCommand = key.preCommand ?: "", postCommand = key.postCommand ?: "",
+                    excludePatterns = key.excludePatterns,
+                    relativePaths = groupItems.map { it.relativePath }, withManifest = true
+                )
+                saveUploadGroupHistory(key, groupItems, result, duration, status, steps, snapshot)
             }
             return result
         }
@@ -468,7 +479,18 @@ class DeployService {
             // 1.1.3 4.2：释放同目标锁（未获取过为 no-op）
             if (downloadLockAcquired) PreflightService.TargetLocks.release(downloadLockKey)
             if (!dryRun) {
-                saveDownloadGroupHistory(key, groupItems, result, duration, status, steps)
+                // 1.1.3 3.5：PULL 计划快照（远程文件不做本地哈希清单）
+                val snapshot = buildSnapshot(
+                    releaseId = java.util.UUID.randomUUID().toString(), type = "PULL",
+                    server = server, serverId = key.serverId,
+                    sourcePath = key.localBaseDir, targetPath = key.remoteBaseDir,
+                    mappingId = key.mappingId, mappingName = mappingNameOf(key.mappingId),
+                    backupDir = "", backupSource = "", unzipDest = "",
+                    preCommand = "", postCommand = "",
+                    excludePatterns = key.excludePatterns,
+                    relativePaths = groupItems.map { it.relativePath }, withManifest = false
+                )
+                saveDownloadGroupHistory(key, groupItems, result, duration, status, steps, snapshot)
             }
             return result
         }
@@ -627,7 +649,16 @@ class DeployService {
             results.add(result)
             // 1.1.3 4.2：释放同目标锁（未获取过的 key 为 no-op）
             PreflightService.TargetLocks.release(PreflightService.TargetLocks.keyOf(key.serverId, key.remoteBaseDir))
-            saveGroupHistory(key, items, effectiveSync, duration, status, backupPath, steps, reportGroup)
+            // 1.1.3 3.5：计划快照随终态历史固化
+            val snapshot = buildSnapshot(
+                releaseId = taskId, type = "DEPLOY", server = server, serverId = key.serverId,
+                sourcePath = key.sourceBaseDir, targetPath = key.remoteBaseDir,
+                mappingId = key.mappingId, mappingName = mappingNameOf(key.mappingId),
+                backupDir = key.backupDir ?: "", backupSource = key.backupSource ?: "",
+                unzipDest = key.unzipDest ?: "", preCommand = key.preCommand ?: "", postCommand = key.postCommand ?: "",
+                excludePatterns = key.excludePatterns, relativePaths = items.map { it.relativePath }, withManifest = true
+            )
+            saveGroupHistory(key, items, effectiveSync, duration, status, backupPath, steps, reportGroup, snapshot)
             return result
         }
         groups.forEach { (key, groupItems) ->
@@ -1014,7 +1045,7 @@ class DeployService {
             ?: run {
                 // 1.1.3 2.2：服务器不存在也写终态历史
                 val error = DeployXBundle.message("deploy.error.serverNotFound", request.serverId)
-                saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+                saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED, releaseId = taskId)
                 return DeployResult(
                     success = false,
                     taskId = taskId,
@@ -1047,7 +1078,7 @@ class DeployService {
         if (preflightResult != null && !preflightResult.pass) {
             val error = PreflightService.getInstance().formatFailure(preflightResult)
             logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
-            saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+            saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED, releaseId = taskId)
             return DeployResult(false, taskId = taskId, error = error, duration = System.currentTimeMillis() - startTime)
         }
 
@@ -1056,7 +1087,7 @@ class DeployService {
         if (!PreflightService.TargetLocks.tryAcquire(targetLockKey)) {
             val error = DeployXBundle.message("deploy.error.targetBusy", request.serverId, request.remotePath)
             logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
-            saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+            saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED, releaseId = taskId)
             return DeployResult(false, taskId = taskId, error = error, duration = System.currentTimeMillis() - startTime)
         }
 
@@ -1092,7 +1123,7 @@ class DeployService {
                 }
                 // 1.1.3 2.2：连接失败也写终态历史
                 val error = DeployXBundle.message("deploy.error.cannotConnectToServer", "${server.displayAddress}$errorDetail")
-                saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+                saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED, releaseId = taskId)
                 return DeployResult(
                     success = false,
                     taskId = taskId,
@@ -1170,7 +1201,7 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.backupFailedErrorLog", backupResult.error ?: ""))
                     // 1.1.3 2.2：备份失败也写终态历史（此前直接返回，历史缺失）
                     saveHistory(request, SyncResult(false, error = DeployXBundle.message("deploy.error.backupFailed", backupResult.error ?: "")),
-                        startTime, HistoryRecord.OperationStatus.FAILED, backupResult.path, steps)
+                        startTime, HistoryRecord.OperationStatus.FAILED, backupResult.path, steps, releaseId = taskId)
                     return DeployResult(
                         success = false,
                         taskId = taskId,
@@ -1203,7 +1234,7 @@ class DeployService {
             steps["upload"] = if (transferResult.success) "ok" else "fail"
             if (!transferResult.success) {
                 logCallback?.invoke(DeployXBundle.message("deploy.log.uploadFailedErrorLog", transferResult.error ?: ""))
-                saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.FAILED, null, steps)
+                saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.FAILED, null, steps, releaseId = taskId)
                 return DeployResult(
                     success = false,
                     taskId = taskId,
@@ -1219,7 +1250,7 @@ class DeployService {
             if (!needsSshConnection) {
                 val duration = System.currentTimeMillis() - startTime
                 logCallback?.invoke(DeployXBundle.message("deploy.log.deployComplete", duration))
-                saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.SUCCESS, null, steps)
+                saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.SUCCESS, null, steps, releaseId = taskId)
                 val reportGroup = ReportBuilder.buildReportGroup(
                     server = server,
                     sourceBaseDir = request.localPath,
@@ -1259,7 +1290,7 @@ class DeployService {
                     // 1.1.3 3.3：自动补偿（可选配置）——立即用本次备份恢复
                     val compensationNote = tryCompensate(server, backupPath, request.remotePath, logCallback ?: {}, steps)
                     // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与批量一致）
-                    saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps)
+                    saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps, releaseId = taskId)
                     return DeployResult(
                         success = false,
                         taskId = taskId,
@@ -1303,7 +1334,7 @@ class DeployService {
                     // 1.1.3 3.3：自动补偿（可选配置）——文件已生效但部署未完成时立即用本次备份恢复
                     val compensationNote = tryCompensate(server, backupPath, request.remotePath, logCallback ?: {}, steps)
                     // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与批量一致）
-                    saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps)
+                    saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps, releaseId = taskId)
                     val reportGroup = ReportBuilder.buildReportGroup(
                         server = server,
                         sourceBaseDir = request.localPath,
@@ -1370,7 +1401,7 @@ class DeployService {
                 tryCompensate(server, backupPath, request.remotePath, logCallback ?: {}, steps)
             }
             saveHistory(request, syncResult ?: SyncResult(false, error = DeployXBundle.message("transfer.cancelled")),
-                startTime, HistoryRecord.OperationStatus.CANCELLED, backupPath, steps)
+                startTime, HistoryRecord.OperationStatus.CANCELLED, backupPath, steps, releaseId = taskId)
             return DeployResult(
                 success = false,
                 taskId = taskId,
@@ -1382,7 +1413,7 @@ class DeployService {
             // 1.1.3 2.2：异常写 FAILED 终态历史
             LOG.error("Deploy failed", e)
             saveHistory(request, syncResult ?: SyncResult(false, error = e.message ?: ""),
-                startTime, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
+                startTime, HistoryRecord.OperationStatus.FAILED, backupPath, steps, releaseId = taskId)
             logCallback?.invoke(DeployXBundle.message("deploy.log.deployExceptionErrorLog", e.message ?: ""))
             return DeployResult(
                 success = false,
@@ -1525,7 +1556,8 @@ class DeployService {
         status: HistoryRecord.OperationStatus,
         backupFilePath: String? = null,
         steps: Map<String, String> = emptyMap(),
-        prebuiltReportGroup: com.alianga.idea.deploy.model.UpdateReportGroup? = null
+        prebuiltReportGroup: com.alianga.idea.deploy.model.UpdateReportGroup? = null,
+        snapshot: com.alianga.idea.deploy.model.PlanSnapshot? = null
     ) {
         val server = ServerManager.getInstance().getServer(key.serverId)
         // 1.1.3 2.2：终态出口已按真实状态构建报告（部分成功/失败不会显示完整成功），此处复用
@@ -1573,7 +1605,9 @@ class DeployService {
                 backupFilePath = backupFilePath ?: "",
                 stepResults = steps,
                 mappingId = key.mappingId,
-                mappingName = mappingNameOf(key.mappingId)
+                mappingName = mappingNameOf(key.mappingId),
+                releaseId = snapshot?.releaseId ?: "",
+                planSnapshot = snapshot
             )
         )
     }
@@ -1589,7 +1623,8 @@ class DeployService {
         syncResult: SyncResult,
         duration: Long,
         status: HistoryRecord.OperationStatus,
-        steps: Map<String, String> = emptyMap()
+        steps: Map<String, String> = emptyMap(),
+        snapshot: com.alianga.idea.deploy.model.PlanSnapshot? = null
     ) {
         val server = ServerManager.getInstance().getServer(key.serverId)
         val reportGroup = if (server != null) {
@@ -1626,7 +1661,9 @@ class DeployService {
                 serverName = reportGroup?.serverName ?: "",
                 serverAddress = reportGroup?.serverAddress ?: "",
                 reportText = reportText,
-                stepResults = steps
+                stepResults = steps,
+                releaseId = snapshot?.releaseId ?: "",
+                planSnapshot = snapshot
             )
         )
     }
@@ -1643,7 +1680,8 @@ class DeployService {
         syncResult: SyncResult,
         duration: Long,
         status: HistoryRecord.OperationStatus,
-        steps: Map<String, String> = emptyMap()
+        steps: Map<String, String> = emptyMap(),
+        snapshot: com.alianga.idea.deploy.model.PlanSnapshot? = null
     ) {
         val server = ServerManager.getInstance().getServer(key.serverId)
         val reportGroup = if (server != null) {
@@ -1685,7 +1723,9 @@ class DeployService {
                 reportText = reportText,
                 stepResults = steps,
                 mappingId = key.mappingId,
-                mappingName = mappingNameOf(key.mappingId)
+                mappingName = mappingNameOf(key.mappingId),
+                releaseId = snapshot?.releaseId ?: "",
+                planSnapshot = snapshot
             )
         )
     }
@@ -1699,13 +1739,28 @@ class DeployService {
         startTime: Long,
         status: com.alianga.idea.deploy.model.HistoryRecord.OperationStatus,
         backupFilePath: String? = null,
-        steps: Map<String, String> = emptyMap()
+        steps: Map<String, String> = emptyMap(),
+        snapshot: com.alianga.idea.deploy.model.PlanSnapshot? = null,
+        releaseId: String = ""
     ) {
         val syncContents = SingleDeployPaths.syncContents(request.localPath, File(request.localPath).isDirectory, request.remotePath)
         // 1.1.1：单路径部署所属映射（同服务器下最深层级）
         val mapping = MappingManager.getInstance().resolveMappingsByLocalPath(request.localPath)
             .map { it.mapping }.filter { it.serverId == request.serverId }.maxByOrNull { it.localDir.length }
         val server = ServerManager.getInstance().getServer(request.serverId)
+        // 1.1.3 3.5：未显式传入快照时按请求就地构建（单路径部署全部终态都固化快照）
+        val effectiveSnapshot = snapshot ?: buildSnapshot(
+            releaseId = releaseId, type = "DEPLOY",
+            server = server,
+            serverId = request.serverId,
+            sourcePath = request.localPath, targetPath = request.remotePath,
+            mappingId = mapping?.effectiveId.orEmpty(), mappingName = mapping?.name.orEmpty(),
+            backupDir = request.backupDir ?: "", backupSource = request.backupSource ?: "",
+            unzipDest = request.unzipDest ?: "", preCommand = request.preCommand ?: "", postCommand = request.postCommand ?: "",
+            excludePatterns = request.excludePatterns,
+            relativePaths = SingleDeployPaths.relativePaths(request.localPath, syncContents),
+            withManifest = true
+        )
         val reportGroup = if (server != null) {
             ReportBuilder.buildReportGroup(
                 server = server,
@@ -1750,10 +1805,53 @@ class DeployService {
                 backupFilePath = backupFilePath ?: "",
                 stepResults = steps,
                 mappingId = mapping?.effectiveId.orEmpty(),
-                mappingName = mapping?.name.orEmpty()
+                mappingName = mapping?.name.orEmpty(),
+                releaseId = effectiveSnapshot.releaseId,
+                planSnapshot = effectiveSnapshot
             )
         )
     }
+
+    /**
+     * 1.1.3 3.5：构建计划快照（部署时刻固化映射/命令/路径/文件清单 SHA-256）。
+     * 原映射被修改/删除后，历史详情与重放配置仍以快照为准。
+     */
+    private fun buildSnapshot(
+        releaseId: String,
+        type: String,
+        server: com.alianga.idea.deploy.model.ServerConfig?,
+        serverId: String,
+        sourcePath: String,
+        targetPath: String,
+        mappingId: String,
+        mappingName: String,
+        backupDir: String,
+        backupSource: String,
+        unzipDest: String,
+        preCommand: String,
+        postCommand: String,
+        excludePatterns: List<String>,
+        relativePaths: List<String>,
+        withManifest: Boolean
+    ): com.alianga.idea.deploy.model.PlanSnapshot = com.alianga.idea.deploy.model.PlanSnapshot(
+        releaseId = releaseId,
+        createdAt = System.currentTimeMillis(),
+        type = type,
+        serverId = serverId,
+        serverAddress = server?.displayAddress ?: serverId,
+        sourcePath = sourcePath,
+        targetPath = targetPath,
+        mappingId = mappingId,
+        mappingName = mappingName,
+        backupDir = backupDir,
+        backupSource = backupSource,
+        unzipDest = unzipDest,
+        preCommand = preCommand,
+        postCommand = postCommand,
+        excludePatterns = excludePatterns,
+        relativePaths = relativePaths,
+        fileManifest = if (withManifest) com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(sourcePath, relativePaths) else emptyMap()
+    )
 
     /** 1.1.1：映射 id → 名称（写入历史，映射之后被改名 / 删除也能看到当时的名称） */
     private fun mappingNameOf(id: String): String =
