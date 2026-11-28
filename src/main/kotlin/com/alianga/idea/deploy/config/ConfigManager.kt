@@ -1,5 +1,6 @@
 package com.alianga.idea.deploy.config
 
+import com.alianga.idea.deploy.DeployXBundle
 import com.alianga.idea.deploy.model.HistoryRecord
 import com.alianga.idea.deploy.model.MappingConfig
 import com.alianga.idea.deploy.model.RollbackRecord
@@ -11,12 +12,22 @@ import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.notification.NotificationAction
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import java.io.File
+import java.io.FileOutputStream
+import java.lang.reflect.Type
 import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
@@ -41,6 +52,12 @@ class ConfigManager internal constructor(private val configDir: File) {
     private val scriptsFile = File(configDir, "scripts.json")
     /** 旧版密码备份仅在成功迁移到持久化 PasswordSafe 后删除。 */
     private val passwordBackupFile = File(configDir, ".passwords.dat")
+
+    /** 1.1.3 6.1：全局写锁 —— 并发保存串行化，避免交错写坏 JSON / 丢最后一轮修改 */
+    private val writeLock = ReentrantLock()
+
+    /** 1.1.3 6.1：损坏文件状态：文件名 → 错误信息；损坏期间禁止自动保存覆盖现场 */
+    private val corruptedFiles = ConcurrentHashMap<String, String>()
 
     companion object {
         private val LOG = Logger.getInstance(ConfigManager::class.java)
@@ -290,59 +307,173 @@ class ConfigManager internal constructor(private val configDir: File) {
         LOG.debug("Password removed from PasswordSafe and cache for server $serverId")
     }
 
+    // ==================== 1.1.3 6.1：原子写、损坏保护与结构化读取 ====================
+
+    /**
+     * 配置读取结果。解析失败不再等同「空配置」：损坏文件被标记保护，
+     * 禁止后续自动保存覆盖现场，直到用户显式恢复。
+     */
+    sealed class LoadResult<out T> {
+        data class Success<T>(val data: T) : LoadResult<T>()
+        data class Error(val file: String, val error: String) : LoadResult<Nothing>()
+    }
+
+    /** 指定配置文件是否处于「已损坏、写保护」状态 */
+    fun isCorrupted(fileName: String): Boolean = corruptedFiles.containsKey(fileName)
+
+    /** 用户显式选择覆盖 / 已恢复后解除写保护 */
+    fun clearCorrupted(fileName: String) {
+        corruptedFiles.remove(fileName)
+    }
+
+    private fun bakFileOf(file: File) = File(file.parentFile, file.name + ".bak")
+
+    /**
+     * 原子写入：同目录临时文件 + flush + fsync + 原子 rename；
+     * 替换前把上一份可用版本保留为 `<name>.json.bak` 供恢复。
+     */
+    private fun atomicWrite(file: File, content: String) {
+        writeLock.withLock {
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            try {
+                if (file.exists()) {
+                    runCatching { file.copyTo(bakFileOf(file), overwrite = true) }
+                        .onFailure { LOG.warn("Failed to back up ${file.name}", it) }
+                }
+                FileOutputStream(tmp).use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    out.fd.sync()
+                }
+                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                // 成功写入新内容后解除该文件的损坏写保护（内容已是可信的新版本）
+                corruptedFiles.remove(file.name)
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
+    }
+
+    private fun markCorrupted(file: File, error: String) {
+        // 仅首次进入损坏态时提示，避免每次读取重复弹通知
+        if (corruptedFiles.putIfAbsent(file.name, error) == null) {
+            notifyConfigCorrupted(file, error)
+        }
+    }
+
+    private fun notifyConfigCorrupted(file: File, error: String) {
+        // 仅在 IDE 内提示；单元测试无 Application 环境时跳过
+        val app = ApplicationManager.getApplication() ?: return
+        app.invokeLater {
+            runCatching {
+                NotificationGroupManager.getInstance()
+                    .getNotificationGroup("DeployX")
+                    .createNotification(
+                        DeployXBundle.message("config.corrupted.notification", file.name, error),
+                        NotificationType.WARNING
+                    )
+                    .addAction(
+                        NotificationAction.createSimpleExpiring(
+                            DeployXBundle.message("config.corrupted.recoverFromBak")
+                        ) { restoreFromBackup(file) }
+                    )
+                    .notify(null)
+            }.onFailure { LOG.warn("Failed to show corrupted-config notification", it) }
+        }
+    }
+
+    /**
+     * 从 `.bak` 恢复损坏的配置文件（用户显式操作：通知里的「从备份恢复」按钮）。
+     * 恢复成功后解除写保护。
+     */
+    fun restoreFromBackup(file: File): Boolean {
+        val bak = bakFileOf(file)
+        if (!bak.exists()) return false
+        val copied = writeLock.withLock {
+            runCatching { bak.copyTo(file, overwrite = true) }.isSuccess
+        }
+        if (copied) clearCorrupted(file.name)
+        return copied
+    }
+
+    /** 通用列表读取：成功清空损坏标记；解析失败返回 Error 并标记写保护 */
+    private fun <T> readList(file: File, type: Type): LoadResult<List<T>> {
+        if (!file.exists()) return LoadResult.Success(emptyList())
+        return try {
+            val data: List<T> = GSON.fromJson(file.readText(), type) ?: emptyList()
+            corruptedFiles.remove(file.name)
+            LoadResult.Success(data)
+        } catch (e: Exception) {
+            LOG.warn("Failed to parse ${file.name}; file kept untouched and write-protected", e)
+            markCorrupted(file, e.message ?: e.javaClass.simpleName)
+            LoadResult.Error(file.absolutePath, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** 损坏文件的写保护：非 force 保存一律拒绝，防止故障配置被空列表覆盖 */
+    private fun ensureWritable(file: File, force: Boolean): Boolean {
+        if (force || !corruptedFiles.containsKey(file.name)) return true
+        // 预期内的保护行为，用 warn 而非 error（不触发 IDE 错误上报）
+        LOG.warn("Refusing to overwrite corrupted ${file.name}; restore or clearCorrupted() first")
+        return false
+    }
+
     // ==================== 服务器配置 ====================
 
     /**
-     * 读取所有服务器配置
+     * 结构化读取服务器配置（1.1.3 6.1）：解析失败返回 LoadResult.Error，不再等同空配置。
      *
      * 兼容逻辑：
      * - 旧版 servers.json 中可能存有明文 password 字段，首次加载时自动迁移到 PasswordSafe
      * - 迁移后 JSON 中的 password 被清空（通过触发 saveServers 重新写入）
      * - 新版 JSON 中 password 为空，密码从 PasswordSafe 加载
      */
-    fun loadServers(): List<ServerConfig> {
-        if (!serversFile.exists()) return emptyList()
-        return try {
-            val type = object : TypeToken<List<ServerConfig>>() {}.type
-            val rawList: List<ServerConfig> = GSON.fromJson(serversFile.readText(), type) ?: emptyList()
+    fun loadServersResult(): LoadResult<List<ServerConfig>> {
+        val type = object : TypeToken<List<ServerConfig>>() {}.type
+        val loaded = readList<ServerConfig>(serversFile, type)
+        if (loaded !is LoadResult.Success) return loaded
+        val rawList = loaded.data
 
-            var needsMigration = false
-            val result = rawList.map { server ->
-                if (server.password.isNotEmpty()) {
-                    // 旧版明文密码：迁移到 PasswordSafe
-                    LOG.info("Migrating password for server ${server.id} from plaintext to PasswordSafe")
-                    savePassword(server.id, server.password)
-                    needsMigration = true
-                    server  // 内存中保持原密码，调用方无感知
-                } else {
-                    // 新版：从 PasswordSafe 加载密码
-                    val pwd = loadPassword(server.id)
-                    if (pwd != null) server.copy(password = pwd) else server
-                }
+        var needsMigration = false
+        val result = rawList.map { server ->
+            if (server.password.isNotEmpty()) {
+                // 旧版明文密码：迁移到 PasswordSafe
+                LOG.info("Migrating password for server ${server.id} from plaintext to PasswordSafe")
+                savePassword(server.id, server.password)
+                needsMigration = true
+                server  // 内存中保持原密码，调用方无感知
+            } else {
+                // 新版：从 PasswordSafe 加载密码
+                val pwd = loadPassword(server.id)
+                if (pwd != null) server.copy(password = pwd) else server
             }
-
-            // 如果有迁移，重新保存以清空 JSON 中的明文密码
-            if (needsMigration) {
-                LOG.info("Password migration completed, rewriting servers.json to remove plaintext passwords")
-                saveServers(result)
-            }
-
-            result
-        } catch (e: Exception) {
-            LOG.warn("Failed to load servers config", e)
-            emptyList()
         }
+
+        // 如果有迁移，重新保存以清空 JSON 中的明文密码
+        if (needsMigration) {
+            LOG.info("Password migration completed, rewriting servers.json to remove plaintext passwords")
+            saveServers(result)
+        }
+
+        return LoadResult.Success(result)
     }
 
     /**
-     * 保存所有服务器配置
+     * 读取所有服务器配置（兼容 API）。损坏时返回空列表；请配合 [isCorrupted] / [loadServersResult] 使用。
+     */
+    fun loadServers(): List<ServerConfig> =
+        (loadServersResult() as? LoadResult.Success)?.data ?: emptyList()
+
+    /**
+     * 保存所有服务器配置（1.1.3 6.1：原子写；损坏写保护期间拒绝覆盖，返回 false）。
      *
      * 密码处理：
      * - 密码单独存到 PasswordSafe，不写入 JSON 明文
      * - 写入 JSON 时 password 字段置空，避免明文泄露
      */
-    fun saveServers(servers: List<ServerConfig>) {
-        try {
+    fun saveServers(servers: List<ServerConfig>, force: Boolean = false): Boolean {
+        if (!ensureWritable(serversFile, force)) return false
+        return try {
             // 把密码存到 PasswordSafe
             servers.forEach { server ->
                 if (server.password.isNotEmpty()) {
@@ -351,122 +482,128 @@ class ConfigManager internal constructor(private val configDir: File) {
             }
             // 写入 JSON 时清空 password 字段（避免明文存储）
             val sanitized = servers.map { it.copy(password = "") }
-            serversFile.writeText(GSON.toJson(sanitized))
+            atomicWrite(serversFile, GSON.toJson(sanitized))
             LOG.info("Saved ${servers.size} servers to config")
+            true
         } catch (e: Exception) {
             LOG.error("Failed to save servers config", e)
+            false
         }
     }
 
     // ==================== 映射配置 ====================
 
-    /**
-     * 读取所有映射配置
-     */
-    fun loadMappings(): List<MappingConfig> {
-        if (!mappingsFile.exists()) return emptyList()
-        return try {
-            val type = object : TypeToken<List<MappingConfig>>() {}.type
-            GSON.fromJson(mappingsFile.readText(), type) ?: emptyList()
-        } catch (e: Exception) {
-            LOG.warn("Failed to load mappings config", e)
-            emptyList()
-        }
+    /** 结构化读取映射配置（1.1.3 6.1） */
+    fun loadMappingsResult(): LoadResult<List<MappingConfig>> {
+        val type = object : TypeToken<List<MappingConfig>>() {}.type
+        return readList(mappingsFile, type)
     }
 
     /**
-     * 保存所有映射配置
+     * 读取所有映射配置（兼容 API）。损坏时返回空列表；请配合 [isCorrupted] 使用。
      */
-    fun saveMappings(mappings: List<MappingConfig>) {
-        try {
-            mappingsFile.writeText(GSON.toJson(mappings))
+    fun loadMappings(): List<MappingConfig> =
+        (loadMappingsResult() as? LoadResult.Success)?.data ?: emptyList()
+
+    /**
+     * 保存所有映射配置（原子写；损坏写保护期间拒绝覆盖，返回 false）
+     */
+    fun saveMappings(mappings: List<MappingConfig>, force: Boolean = false): Boolean {
+        if (!ensureWritable(mappingsFile, force)) return false
+        return try {
+            atomicWrite(mappingsFile, GSON.toJson(mappings))
             LOG.info("Saved ${mappings.size} mappings to config")
+            true
         } catch (e: Exception) {
             LOG.error("Failed to save mappings config", e)
+            false
         }
     }
 
     // ==================== 历史记录 ====================
 
-    /**
-     * 读取历史记录
-     */
-    fun loadHistory(): List<HistoryRecord> {
-        if (!historyFile.exists()) return emptyList()
-        return try {
-            val type = object : TypeToken<List<HistoryRecord>>() {}.type
-            GSON.fromJson(historyFile.readText(), type) ?: emptyList()
-        } catch (e: Exception) {
-            LOG.warn("Failed to load history", e)
-            emptyList()
-        }
+    /** 结构化读取历史记录（1.1.3 6.1） */
+    fun loadHistoryResult(): LoadResult<List<HistoryRecord>> {
+        val type = object : TypeToken<List<HistoryRecord>>() {}.type
+        return readList(historyFile, type)
     }
 
     /**
-     * 保存历史记录
+     * 读取历史记录（兼容 API）。损坏时返回空列表；请配合 [isCorrupted] 使用。
      */
-    fun saveHistory(records: List<HistoryRecord>) {
-        try {
-            historyFile.writeText(GSON.toJson(records))
+    fun loadHistory(): List<HistoryRecord> =
+        (loadHistoryResult() as? LoadResult.Success)?.data ?: emptyList()
+
+    /**
+     * 保存历史记录（原子写；损坏写保护期间拒绝覆盖，返回 false）
+     */
+    fun saveHistory(records: List<HistoryRecord>, force: Boolean = false): Boolean {
+        if (!ensureWritable(historyFile, force)) return false
+        return try {
+            atomicWrite(historyFile, GSON.toJson(records))
             LOG.info("Saved ${records.size} history records")
+            true
         } catch (e: Exception) {
             LOG.error("Failed to save history", e)
+            false
         }
     }
 
     // ==================== 回滚记录 ====================
 
-    /**
-     * 读取回滚历史记录
-     */
-    fun loadRollbackHistory(): List<RollbackRecord> {
-        if (!rollbackHistoryFile.exists()) return emptyList()
-        return try {
-            val type = object : TypeToken<List<RollbackRecord>>() {}.type
-            GSON.fromJson(rollbackHistoryFile.readText(), type) ?: emptyList()
-        } catch (e: Exception) {
-            LOG.warn("Failed to load rollback history", e)
-            emptyList()
-        }
+    /** 结构化读取回滚历史记录（1.1.3 6.1） */
+    fun loadRollbackHistoryResult(): LoadResult<List<RollbackRecord>> {
+        val type = object : TypeToken<List<RollbackRecord>>() {}.type
+        return readList(rollbackHistoryFile, type)
     }
 
     /**
-     * 保存回滚历史记录
+     * 读取回滚历史记录（兼容 API）。损坏时返回空列表；请配合 [isCorrupted] 使用。
      */
-    fun saveRollbackHistory(records: List<RollbackRecord>) {
-        try {
-            rollbackHistoryFile.writeText(GSON.toJson(records))
+    fun loadRollbackHistory(): List<RollbackRecord> =
+        (loadRollbackHistoryResult() as? LoadResult.Success)?.data ?: emptyList()
+
+    /**
+     * 保存回滚历史记录（原子写；损坏写保护期间拒绝覆盖，返回 false）
+     */
+    fun saveRollbackHistory(records: List<RollbackRecord>, force: Boolean = false): Boolean {
+        if (!ensureWritable(rollbackHistoryFile, force)) return false
+        return try {
+            atomicWrite(rollbackHistoryFile, GSON.toJson(records))
             LOG.info("Saved ${records.size} rollback records")
+            true
         } catch (e: Exception) {
             LOG.error("Failed to save rollback history", e)
+            false
         }
     }
 
     // ==================== 脚本配置 ====================
 
-    /**
-     * 读取所有脚本配置
-     */
-    fun loadScripts(): List<ScriptConfig> {
-        if (!scriptsFile.exists()) return emptyList()
-        return try {
-            val type = object : TypeToken<List<ScriptConfig>>() {}.type
-            GSON.fromJson(scriptsFile.readText(), type) ?: emptyList()
-        } catch (e: Exception) {
-            LOG.warn("Failed to load scripts config", e)
-            emptyList()
-        }
+    /** 结构化读取脚本配置（1.1.3 6.1） */
+    fun loadScriptsResult(): LoadResult<List<ScriptConfig>> {
+        val type = object : TypeToken<List<ScriptConfig>>() {}.type
+        return readList(scriptsFile, type)
     }
 
     /**
-     * 保存所有脚本配置
+     * 读取所有脚本配置（兼容 API）。损坏时返回空列表；请配合 [isCorrupted] 使用。
      */
-    fun saveScripts(scripts: List<ScriptConfig>) {
-        try {
-            scriptsFile.writeText(GSON.toJson(scripts))
+    fun loadScripts(): List<ScriptConfig> =
+        (loadScriptsResult() as? LoadResult.Success)?.data ?: emptyList()
+
+    /**
+     * 保存所有脚本配置（原子写；损坏写保护期间拒绝覆盖，返回 false）
+     */
+    fun saveScripts(scripts: List<ScriptConfig>, force: Boolean = false): Boolean {
+        if (!ensureWritable(scriptsFile, force)) return false
+        return try {
+            atomicWrite(scriptsFile, GSON.toJson(scripts))
             LOG.info("Saved ${scripts.size} scripts to config")
+            true
         } catch (e: Exception) {
             LOG.error("Failed to save scripts config", e)
+            false
         }
     }
 
