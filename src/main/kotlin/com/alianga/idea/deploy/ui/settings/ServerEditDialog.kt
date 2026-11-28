@@ -53,6 +53,10 @@ class ServerEditDialog(
     private val authTypeCombo = JComboBox(ServerConfig.AuthType.entries.toTypedArray())
     private val passwordField = JBPasswordField()
     private val keyFileField = TextFieldWithBrowseButton()
+
+    /** 1.1.3 6.6：主机指纹校验模式与固定指纹（信任链） */
+    private val hostKeyModeCombo = JComboBox(ServerConfig.HostKeyCheckMode.entries.toTypedArray())
+    private val hostFingerprintField = JBTextField()
     private val showPasswordCheck = JBCheckBox(DeployXBundle.message("dialog.server.checkbox.showPassword"))
     private val defaultEchoChar = passwordField.echoChar
     private val isDefaultCheck = JBCheckBox(DeployXBundle.message("dialog.server.checkbox.setAsDefault"))
@@ -117,6 +121,8 @@ class ServerEditDialog(
             .addLabeledComponent(DeployXBundle.message("dialog.server.label.user"), userField)
             .addLabeledComponent(DeployXBundle.message("dialog.server.label.authType"), authTypeCombo)
             .addLabeledComponent(authFieldLabel, authFieldPanel)
+            .addLabeledComponent(DeployXBundle.message("dialog.server.label.hostKeyMode"), hostKeyModeCombo)
+            .addLabeledComponent(DeployXBundle.message("dialog.server.label.hostFingerprint"), hostFingerprintField)
             .addComponent(testConnectionButton)
             .panel
 
@@ -177,6 +183,8 @@ class ServerEditDialog(
         authTypeCombo.selectedItem = server.authType
         passwordField.text = server.password
         keyFileField.text = server.keyFile
+        hostKeyModeCombo.selectedItem = server.hostKeyCheckMode
+        hostFingerprintField.text = server.hostFingerprint
         isDefaultCheck.isSelected = false // 复制时默认不设为默认
         groupField.text = server.group
         tagsField.text = server.tags.joinToString(", ")
@@ -318,6 +326,9 @@ class ServerEditDialog(
                 isDefault = isDefaultCheck.isSelected,
                 group = groupField.text.trim(),
                 tags = tagsField.text.split(",").map { it.trim() }.filter { it.isNotBlank() },
+                hostKeyCheckMode = hostKeyModeCombo.selectedItem as? ServerConfig.HostKeyCheckMode
+                    ?: ServerConfig.HostKeyCheckMode.ACCEPT_NEW,
+                hostFingerprint = hostFingerprintField.text.trim(),
                 type = ServerConfig.ServerType.SSH
             )
         }

@@ -44,7 +44,20 @@ data class ServerConfig(
      * 兼容旧配置：缺失时默认为 SSH。
      */
     @SerializedName("type")
-    val type: ServerType = ServerType.SSH
+    val type: ServerType = ServerType.SSH,
+
+    /**
+     * 1.1.3 6.6：主机指纹校验模式。
+     * - ACCEPT_NEW（默认）：首次连接自动记录指纹，指纹变化后必须阻断
+     * - STRICT：仅信任已固定指纹 / 信任库中的主机
+     * - NO：不校验（兼容旧配置，仅限显式 opt-in）
+     */
+    @SerializedName("host_key_check_mode")
+    val hostKeyCheckMode: HostKeyCheckMode = HostKeyCheckMode.ACCEPT_NEW,
+
+    /** 1.1.3 6.6：固定主机指纹（SHA-256，形如 SHA256:... 或裸 base64/hex）；留空则使用信任库 */
+    @SerializedName("host_fingerprint")
+    val hostFingerprint: String = ""
 ) {
     /**
      * 服务器类型。
@@ -74,6 +87,28 @@ data class ServerConfig(
         companion object {
             fun fromValue(value: String): AuthType =
                 entries.firstOrNull { it.value == value } ?: PASSWORD
+        }
+    }
+
+    /**
+     * 1.1.3 6.6：主机指纹校验模式（JSch 与 rsync 共用同一策略）。
+     */
+    enum class HostKeyCheckMode(val value: String) {
+        /** 首次自动信任并记录指纹，之后指纹变化必须阻断（OpenSSH accept-new 语义） */
+        @SerializedName("accept_new")
+        ACCEPT_NEW("accept_new"),
+
+        /** 严格校验：仅接受已固定指纹 / 信任库中的主机 */
+        @SerializedName("strict")
+        STRICT("strict"),
+
+        /** 不校验（兼容旧行为，需显式配置；日志与预检将提示风险） */
+        @SerializedName("no")
+        NO("no");
+
+        companion object {
+            fun fromValue(value: String): HostKeyCheckMode =
+                entries.firstOrNull { it.value == value } ?: ACCEPT_NEW
         }
     }
 

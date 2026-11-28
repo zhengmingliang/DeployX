@@ -1060,13 +1060,28 @@ class RsyncWrapper {
      * 构建 SSH 选项字符串
      * 密码认证时返回 ssh 命令（sshpass 已在外层处理）
      * 密钥认证时添加 -i 参数（使用 AuthContext 中的 keyFile，可能是权限修复后的临时文件）
+     *
+     * 1.1.3 6.6：主机指纹校验模式与 JSch 侧策略一致（rsync 使用系统 OpenSSH 的
+     * known_hosts 存储信任记录，而非 DeployX 信任库）：
+     * - ACCEPT_NEW → accept-new：首次自动记录，之后变化阻断
+     * - STRICT → yes：严格校验
+     * - NO → no（兼容旧配置）
      */
     private fun buildSshOptions(serverConfig: ServerConfig, keyFile: String? = null): String {
-        val opts = StringBuilder("${resolveSshCommand()} -o StrictHostKeyChecking=no -o ConnectTimeout=")
+        val hostKeyChecking = when (serverConfig.hostKeyCheckMode) {
+            ServerConfig.HostKeyCheckMode.ACCEPT_NEW -> "accept-new"
+            ServerConfig.HostKeyCheckMode.STRICT -> "yes"
+            ServerConfig.HostKeyCheckMode.NO -> "no"
+        }
+        val opts = StringBuilder("${resolveSshCommand()} -o StrictHostKeyChecking=$hostKeyChecking -o ConnectTimeout=")
         opts.append(FileSyncSettings.getInstance().connectTimeout / 1000) // 转为秒
         // 不写 known_hosts：cygwin ssh 默认写 /home/<user>/.ssh/known_hosts，精简 cygwin 包可能无此目录，
-        // 报 "Could not create directory" 警告；显式指向 /dev/null 可消除（StrictHostKeyChecking=no 已禁用校验）
-        opts.append(" -o UserKnownHostsFile=/dev/null")
+        // 报 "Could not create directory" 警告；显式指向 /dev/null 可消除。
+        // 注意：NO / accept-new 模式下 ssh 会把指纹写入该文件——NO 模式保持原行为；
+        // accept-new 需要持久 known_hosts 才能发现后续变化，故仅在 NO 模式下指向 /dev/null。
+        if (serverConfig.hostKeyCheckMode == ServerConfig.HostKeyCheckMode.NO) {
+            opts.append(" -o UserKnownHostsFile=/dev/null")
+        }
 
         if (serverConfig.port != 22) {
             opts.append(" -p ${serverConfig.port}")

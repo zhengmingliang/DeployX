@@ -31,6 +31,9 @@ class SshConnection(private val serverConfig: ServerConfig) {
 
     private var session: Session? = null
 
+    /** 1.1.3 6.6：本连接的主机指纹校验仓库（绑定当前服务器配置），用于生成清晰的失败原因 */
+    private val hostKeyRepository = DeployXHostKeyRepository(HostKeyTrustService.getInstance(), serverConfig)
+
     /**
      * 建立 SSH 连接（带重试机制）
      */
@@ -56,6 +59,8 @@ class SshConnection(private val serverConfig: ServerConfig) {
             try {
                 // 每次连接使用独立的 JSch 实例，避免多服务器并发部署时共享 identity 列表引发线程安全与密钥混用问题
                 val jsch = JSch()
+                // 1.1.3 6.6：接入主机指纹信任链（策略见 DeployXHostKeyRepository）
+                jsch.setHostKeyRepository(hostKeyRepository)
                 val session = jsch.getSession(serverConfig.user, serverConfig.host, serverConfig.port)
                 val timeout = FileSyncSettings.getInstance().connectTimeout
 
@@ -73,7 +78,8 @@ class SshConnection(private val serverConfig: ServerConfig) {
 
                 // SSH 配置 - 优化 mwiede JSch 2.28.3 的兼容性
                 val config = Properties().apply {
-                    put("StrictHostKeyChecking", "no")
+                    // 主机指纹校验交给 DeployXHostKeyRepository 决策（固定指纹 / 信任库 / 模式）
+                    put("StrictHostKeyChecking", "yes")
                     // 连接超时（毫秒）- 用于 socket 连接阶段
                     put("ConnectTimeout", timeout.toString())
                     // 会话超时（毫秒）- 用于读取超时
@@ -100,6 +106,11 @@ class SshConnection(private val serverConfig: ServerConfig) {
                 return ConnectResult(true)
             } catch (e: Exception) {
                 lastException = e
+                // 1.1.3 6.6：指纹变化/未知主机属于安全阻断，不做无意义重试，直接返回明确原因
+                hostKeyRepository.rejectionReason?.let { reason ->
+                    LOG.warn("Host key verification blocked connection to ${serverConfig.displayAddress}: $reason")
+                    return ConnectResult(false, buildHostKeyFailureMessage(reason), "HostKeyVerificationException")
+                }
                 val errorMsg = "SSH connection attempt $attempt failed to ${serverConfig.displayAddress}: ${e.message}"
                 LOG.warn(errorMsg, e)
 
@@ -115,6 +126,22 @@ class SshConnection(private val serverConfig: ServerConfig) {
         val exceptionClass = lastException?.javaClass?.simpleName
         LOG.error(finalErrorMsg, lastException)
         return ConnectResult(false, finalErrorMsg, exceptionClass)
+    }
+
+    /** 1.1.3 6.6：把信任链拒绝原因转成面向用户的错误信息 */
+    private fun buildHostKeyFailureMessage(reason: String): String {
+        val parts = reason.split("|")
+        val kind = parts.getOrNull(0)
+        val host = parts.getOrNull(1) ?: serverConfig.host
+        val presented = parts.getOrNull(2) ?: ""
+        val known = parts.getOrNull(3) ?: ""
+        return when (kind) {
+            "changed", "pinned-fingerprint-mismatch" -> DeployXBundle.message(
+                "ssh.hostKey.changed", serverConfig.displayAddress, presented, known
+            )
+            "unknown" -> DeployXBundle.message("ssh.hostKey.unknown", serverConfig.displayAddress, presented)
+            else -> DeployXBundle.message("ssh.hostKey.changed", serverConfig.displayAddress, presented, known)
+        }
     }
 
     /**
