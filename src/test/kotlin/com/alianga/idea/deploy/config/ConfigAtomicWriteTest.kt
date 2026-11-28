@@ -39,9 +39,11 @@ class ConfigAtomicWriteTest {
         assertNotEquals(before, after)
         // tmp 清理干净
         assertFalse(File(configDir, "mappings.json.tmp").exists())
-        // JSON 完整可解析（不是半截文件），且是新版内容
+        // JSON 完整可解析（不是半截文件），且是 v1 版本化包装的新版内容
+        assertTrue(after.contains("\"schemaVersion\":1"))
         val type = com.google.gson.reflect.TypeToken.getParameterized(List::class.java, MappingConfig::class.java).type
-        val parsed: List<MappingConfig> = gson.fromJson(after, type)
+        val itemsJson = SchemaVersions.itemsJsonOf(after) ?: throw AssertionError("必须是 v1 包装: $after")
+        val parsed: List<MappingConfig> = gson.fromJson(itemsJson, type)
         assertEquals("v2", parsed[0].name)
     }
 
@@ -112,9 +114,10 @@ class ConfigAtomicWriteTest {
         pool.shutdown()
 
         val content = File(configDir, "mappings.json").readText()
-        // 文件是完整 JSON（无交错写坏），且是最后一轮中某次写入的完整内容
+        // 文件是完整 JSON（无交错写坏），且是最后一轮中某次写入的完整内容（v1 包装）
+        val itemsJson = SchemaVersions.itemsJsonOf(content) ?: throw AssertionError("必须是 v1 包装: $content")
         val type = com.google.gson.reflect.TypeToken.getParameterized(List::class.java, MappingConfig::class.java).type
-        val parsed: List<MappingConfig> = gson.fromJson(content, type)
+        val parsed: List<MappingConfig> = gson.fromJson(itemsJson, type)
         val name = parsed[0].name
         assertTrue(name.startsWith("c"), "最终内容应是任一成功写入的版本: $name")
         assertTrue(content.trimEnd().endsWith("]"), "JSON 完整闭合")

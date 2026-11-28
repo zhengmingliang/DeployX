@@ -442,11 +442,18 @@ class ConfigManager internal constructor(private val configDir: File) {
         return copied
     }
 
-    /** 通用列表读取：成功清空损坏标记；解析失败返回 Error 并标记写保护 */
+    /**
+     * 通用列表读取（1.1.3 9.4：版本化 Schema —— 旧裸数组 v0 与 v1 包装均可读）。
+     * 成功清空损坏标记；解析失败返回 Error 并标记写保护（原文件不被覆盖）。
+     */
     private fun <T> readList(file: File, type: Type): LoadResult<List<T>> {
         if (!file.exists()) return LoadResult.Success(emptyList())
         return try {
-            val data: List<T> = GSON.fromJson(file.readText(), type) ?: emptyList()
+            val text = file.readText()
+            // 1.1.3 9.4：v0 裸数组先提取 items 再解析；v1 包装校验版本
+            val itemsJson = SchemaVersions.itemsJsonOf(text)
+                ?: throw IllegalStateException("unrecognized config schema in ${file.name}")
+            val data: List<T> = GSON.fromJson(itemsJson, type) ?: emptyList()
             corruptedFiles.remove(file.name)
             LoadResult.Success(data)
         } catch (e: Exception) {
@@ -538,7 +545,7 @@ class ConfigManager internal constructor(private val configDir: File) {
 
             // 写入 JSON 时清空 password 字段（避免明文存储）
             val sanitized = servers.map { it.copy(password = "") }
-            atomicWrite(serversFile, GSON.toJson(sanitized))
+            atomicWrite(serversFile, SchemaVersions.wrap(GSON.toJson(sanitized)))
             LOG.info("Saved ${servers.size} servers to config")
             true
         } catch (e: Exception) {
@@ -581,7 +588,7 @@ class ConfigManager internal constructor(private val configDir: File) {
     fun saveMappings(mappings: List<MappingConfig>, force: Boolean = false): Boolean {
         if (!ensureWritable(mappingsFile, force)) return false
         return try {
-            atomicWrite(mappingsFile, GSON.toJson(mappings))
+            atomicWrite(mappingsFile, SchemaVersions.wrap(GSON.toJson(mappings)))
             LOG.info("Saved ${mappings.size} mappings to config")
             true
         } catch (e: Exception) {
@@ -610,7 +617,7 @@ class ConfigManager internal constructor(private val configDir: File) {
     fun saveHistory(records: List<HistoryRecord>, force: Boolean = false): Boolean {
         if (!ensureWritable(historyFile, force)) return false
         return try {
-            atomicWrite(historyFile, GSON.toJson(records))
+            atomicWrite(historyFile, SchemaVersions.wrap(GSON.toJson(records)))
             LOG.info("Saved ${records.size} history records")
             true
         } catch (e: Exception) {
@@ -639,7 +646,7 @@ class ConfigManager internal constructor(private val configDir: File) {
     fun saveRollbackHistory(records: List<RollbackRecord>, force: Boolean = false): Boolean {
         if (!ensureWritable(rollbackHistoryFile, force)) return false
         return try {
-            atomicWrite(rollbackHistoryFile, GSON.toJson(records))
+            atomicWrite(rollbackHistoryFile, SchemaVersions.wrap(GSON.toJson(records)))
             LOG.info("Saved ${records.size} rollback records")
             true
         } catch (e: Exception) {
@@ -668,7 +675,7 @@ class ConfigManager internal constructor(private val configDir: File) {
     fun saveScripts(scripts: List<ScriptConfig>, force: Boolean = false): Boolean {
         if (!ensureWritable(scriptsFile, force)) return false
         return try {
-            atomicWrite(scriptsFile, GSON.toJson(scripts))
+            atomicWrite(scriptsFile, SchemaVersions.wrap(GSON.toJson(scripts)))
             LOG.info("Saved ${scripts.size} scripts to config")
             true
         } catch (e: Exception) {
@@ -693,7 +700,7 @@ class ConfigManager internal constructor(private val configDir: File) {
     fun saveEnvironments(environments: List<EnvironmentProfile>, force: Boolean = false): Boolean {
         if (!ensureWritable(environmentsFile, force)) return false
         return try {
-            atomicWrite(environmentsFile, GSON.toJson(environments))
+            atomicWrite(environmentsFile, SchemaVersions.wrap(GSON.toJson(environments)))
             LOG.info("Saved ${environments.size} environments to config")
             true
         } catch (e: Exception) {

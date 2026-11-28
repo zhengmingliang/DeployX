@@ -91,7 +91,7 @@ object RollbackCommands {
         record: HistoryRecord, status: HistoryRecord.OperationStatus, duration: Long,
         preArchive: String?, postRan: Boolean, files: List<String>, report: String
     ): HistoryRecord = HistoryRecord(
-        id = System.currentTimeMillis().toString() + "-rb",
+        id = com.alianga.idea.deploy.config.RecordIds.uuid(),
         type = HistoryRecord.OperationType.ROLLBACK,
         sourcePath = record.backupFilePath, serverId = record.serverId, targetPath = record.targetPath,
         fileCount = files.size, duration = duration, status = status,

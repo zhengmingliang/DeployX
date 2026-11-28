@@ -10,7 +10,7 @@ import java.util.Locale
  */
 data class HistoryRecord(
     @SerializedName("id")
-    val id: String = System.currentTimeMillis().toString(),
+    val id: String = com.alianga.idea.deploy.config.RecordIds.uuid(),
 
     @SerializedName("timestamp")
     val timestamp: Long = System.currentTimeMillis(),

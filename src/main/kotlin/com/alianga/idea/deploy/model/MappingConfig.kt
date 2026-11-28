@@ -69,8 +69,8 @@ data class MappingConfig(
     val postCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL
 ) {
     companion object {
-        fun generateId(): String =
-            System.currentTimeMillis().toString(36) + "_" + (Math.random() * 100000).toInt().toString(36)
+        /** 1.1.3 9.4：UUID id（高并发唯一；旧 legacy_* id 仍可读） */
+        fun generateId(): String = java.util.UUID.randomUUID().toString()
 
         /**
          * 确保配置有唯一ID（兼容旧数据：旧数据没有 id 字段，用 name 的 hash 作为 id）
