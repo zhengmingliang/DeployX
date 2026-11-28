@@ -371,6 +371,9 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
     private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
     private var lastUpdateReport: UpdateReport? = null
+
+    /** 1.1.3 4.4：报告绑定的任务 ID（复制/导出时可见，便于与日志/运行事件对齐） */
+    private var lastReportTaskId: String? = null
     private var lastUpdateReportText: String = ""
 
     /** 语言变更监听器注销回调，dispose 时调用以避免内存泄漏。 */
@@ -1969,7 +1972,10 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 else
                     DeployXBundle.message("toolwindow.progress.uploadComplete", successCount, safeResults.size)
                 refreshHistory()
-                if (!token.isCancelled()) notifyTransferResult(successCount, safeResults.size)
+                if (!token.isCancelled()) notifyTransferResult(
+                    successCount, safeResults.size,
+                    safeResults.firstOrNull { !it.success }?.error
+                )
             },
             taskBody = { cancelToken ->
                 deployService.uploadBatch(
@@ -2002,14 +2008,17 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             onProgressDone = { token, results: List<com.alianga.idea.deploy.model.DeployResult>? ->
                 val safeResults = results.orEmpty()
                 val successCount = safeResults.count { it.success }
-                updateLastReport("DEPLOY", safeResults.mapNotNull { it.reportGroup })
+                updateLastReport("DEPLOY", safeResults.mapNotNull { it.reportGroup }, safeResults.firstOrNull()?.taskId)
                 progressBar.value = 100
                 progressLabel.text = if (token.isCancelled())
                     DeployXBundle.message("toolwindow.progress.aborted")
                 else
                     DeployXBundle.message("toolwindow.progress.batchDeployComplete", successCount, safeResults.size)
                 refreshHistory()
-                if (!token.isCancelled()) notifyTransferResult(successCount, safeResults.size)
+                if (!token.isCancelled()) notifyTransferResult(
+                    successCount, safeResults.size,
+                    safeResults.firstOrNull { !it.success }?.error
+                )
             },
             taskBody = { cancelToken ->
                 deployService.deployBatch(
@@ -2094,7 +2103,10 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 else
                     DeployXBundle.message("toolwindow.progress.pullComplete")
                 refreshHistory()
-                if (!token.isCancelled()) notifyTransferResult(successCount, safeResults.size)
+                if (!token.isCancelled()) notifyTransferResult(
+                    successCount, safeResults.size,
+                    safeResults.firstOrNull { !it.success }?.error
+                )
             },
             taskBody = { cancelToken ->
                 deployService.downloadBatch(
@@ -2246,10 +2258,11 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         )
     }
 
-    private fun updateLastReport(operationType: String, groups: List<UpdateReportGroup>) {
+    private fun updateLastReport(operationType: String, groups: List<UpdateReportGroup>, taskId: String? = null) {
         if (groups.isEmpty()) return
         val report = UpdateReport(operationType = operationType, groups = groups)
         lastUpdateReport = report
+        lastReportTaskId = taskId
         lastUpdateReportText = UpdateReportFormatter.format(report)
         appendLog(DeployXBundle.message("toolwindow.report.generated"))
     }
@@ -2257,7 +2270,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
     /**
      * 批量传输完成后弹出系统通知。
      */
-    private fun notifyTransferResult(successCount: Int, total: Int) {
+    private fun notifyTransferResult(successCount: Int, total: Int, firstError: String? = null) {
         transferNotified = true
         val failCount = total - successCount
         val (message, type) = when {
@@ -2265,7 +2278,26 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             successCount == 0 -> DeployXBundle.message("notification.transfer.allFailed", total) to NotificationType.ERROR
             else -> DeployXBundle.message("notification.transfer.partial", successCount, failCount) to NotificationType.WARNING
         }
+        // 1.1.3 4.4：失败时附「原因 / 修复动作」结构化提示 + 查看日志入口
+        if (failCount > 0) {
+            val hint = failureHint(firstError)
+            runCatching {
+                com.intellij.notification.NotificationGroupManager.getInstance()
+                    .getNotificationGroup("DeployX")
+                    .createNotification("$message\n$hint", if (type == NotificationType.ERROR) com.intellij.notification.NotificationType.ERROR else com.intellij.notification.NotificationType.WARNING)
+                    .addAction(com.intellij.notification.NotificationAction.createSimple(DeployXBundle.message("toolwindow.status.viewLog")) { switchToLogTab() })
+                    .notify(project)
+            }
+        }
         ActionUtils.showSystemNotification(project, "DeployX", message, type)
+    }
+
+    /** 1.1.3 4.4：按错误分类生成「原因 / 修复动作」提示（不依赖 UI 语言） */
+    private fun failureHint(errorText: String?): String {
+        val kind = com.alianga.idea.deploy.service.TransferErrorKind.classify(errorText = errorText)
+        val cause = DeployXBundle.message("transfer.error." + kind.name.lowercase())
+        val fix = DeployXBundle.message("transfer.fix." + kind.name.lowercase())
+        return DeployXBundle.message("notification.transfer.hint", cause, fix)
     }
 
     private fun copyLastReport() {
@@ -2274,7 +2306,9 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             return
         }
         CopyPasteManager.getInstance().setContents(StringSelection(lastUpdateReportText))
-        Messages.showInfoMessage(DeployXBundle.message("toolwindow.report.copied"), DeployXBundle.message("toolwindow.report.copy.title"))
+        // 1.1.3 4.4：报告与任务 ID 绑定提示（可与日志/运行事件对齐）
+        val taskIdNote = lastReportTaskId?.let { "\n" + DeployXBundle.message("toolwindow.report.taskIdNote", it) } ?: ""
+        Messages.showInfoMessage(DeployXBundle.message("toolwindow.report.copied") + taskIdNote, DeployXBundle.message("toolwindow.report.copy.title"))
     }
 
     private fun exportLastReport() {
@@ -2578,7 +2612,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             "Deploying...",
             onProgressDone = { token, result: com.alianga.idea.deploy.model.DeployResult? ->
                 progressBar.value = if (result?.success == true) 100 else progressBar.value
-                updateLastReport("MANUAL_DEPLOY", listOfNotNull(result?.reportGroup))
+                updateLastReport("MANUAL_DEPLOY", listOfNotNull(result?.reportGroup), result?.taskId)
                 progressLabel.text = when {
                     token.isCancelled() -> DeployXBundle.message("toolwindow.progress.aborted")
                     result?.success == true -> DeployXBundle.message("toolwindow.progress.deployComplete")
