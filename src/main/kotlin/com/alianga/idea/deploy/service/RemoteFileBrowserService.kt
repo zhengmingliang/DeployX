@@ -158,7 +158,7 @@ class RemoteFileBrowserService : Disposable {
             }
             // 追踪：按本地文件路径索引（而非 VirtualFile 实例）
             openRemoteFiles[vfile.path] = RemoteFileHandle(server.id, remotePath, fileName, localFile.absolutePath)
-            FileEditorManager.getInstance(project).openFile(vfile, true)
+            project.getService(FileEditorManager::class.java).openFile(vfile, true)
         } catch (e: Exception) {
             LOG.warn("Failed to create temp file for editor", e)
             notify(project, "Failed to open remote file: ${e.message}", NotificationType.ERROR)

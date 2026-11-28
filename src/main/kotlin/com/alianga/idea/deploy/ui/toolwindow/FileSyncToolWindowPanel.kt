@@ -1347,7 +1347,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                             }
                         }
                 }.getOrNull()
-                    ?: com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).selectedFiles.firstOrNull()
+                    ?: project.getService(com.intellij.openapi.fileEditor.FileEditorManager::class.java).selectedFiles.firstOrNull()
                 selected?.takeIf { it.isInLocalFileSystem }?.let { autoFillLocal(it.path) }
             }
         }

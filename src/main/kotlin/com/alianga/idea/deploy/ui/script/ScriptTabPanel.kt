@@ -596,7 +596,10 @@ class ScriptTabPanel(private val project: Project) : JPanel(BorderLayout(JBUI.sc
 
     private fun onExportJson() {
         val s = selected() ?: return
-        val descriptor = com.intellij.openapi.fileChooser.FileSaverDescriptor(DeployXBundle.message("script.tab2.exportJson"), "", "json")
+        // 显式展开 varargs，避免编译到部分新版本额外提供的三字符串重载；2023/2024 仅提供 String... 构造器。
+        val descriptor = com.intellij.openapi.fileChooser.FileSaverDescriptor(
+            DeployXBundle.message("script.tab2.exportJson"), "", *arrayOf("json")
+        )
         val wrapper = com.intellij.openapi.fileChooser.FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project)
             .save("deployx-script-${s.name.ifBlank { s.id }}.json") ?: return
         val json = com.alianga.idea.deploy.model.NullSafeModels.builder().setPrettyPrinting().disableHtmlEscaping().create().toJson(s)
