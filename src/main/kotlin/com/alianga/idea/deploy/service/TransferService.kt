@@ -34,6 +34,17 @@ class TransferService {
 
         fun getInstance(): TransferService =
             ApplicationManager.getApplication().getService(TransferService::class.java)
+
+        /**
+         * 1.1.3 6.5：传输后端决策（纯函数，便于契约测试）。
+         * RSYNC_ONLY 严格契约：依赖不满足时返回 null（调用方硬失败并给出修复动作），
+         * 绝不静默降级 SFTP；只有 AUTO 才允许降级。
+         */
+        internal fun decideMethod(mode: TransferMode, rsyncAvailable: Boolean): String? = when (mode) {
+            TransferMode.SFTP_ONLY -> "sftp"
+            TransferMode.RSYNC_ONLY -> if (rsyncAvailable) "rsync" else null
+            TransferMode.AUTO -> if (rsyncAvailable) "rsync" else "sftp"
+        }
     }
 
     private val rsyncWrapper = RsyncWrapper()
@@ -63,7 +74,7 @@ class TransferService {
             when (chooseMethod(serverConfig, logCallback)) {
                 "rsync" -> rsyncWrapper.sync(localPath, remotePath, serverConfig, options, logCallback, progressCallback, cancelToken)
                 "sftp" -> sftpClient.upload(localPath, remotePath, serverConfig, options, logCallback, progressCallback, cancelToken)
-                else -> SyncResult(false, error = "未知传输方式")
+                else -> SyncResult(false, error = DeployXBundle.message("transfer.rsyncOnly.unavailable"))
             }
         }
     }
@@ -94,7 +105,7 @@ class TransferService {
             when (chooseMethod(serverConfig, logCallback)) {
                 "rsync" -> rsyncWrapper.syncFilesFrom(sourceBaseDir, remoteBaseDir, relativePaths, serverConfig, options, logCallback, progressCallback, cancelToken)
                 "sftp" -> sftpClient.uploadFilesFrom(sourceBaseDir, remoteBaseDir, relativePaths, serverConfig, options, logCallback, progressCallback, cancelToken)
-                else -> SyncResult(false, error = "未知传输方式")
+                else -> SyncResult(false, error = DeployXBundle.message("transfer.rsyncOnly.unavailable"))
             }
         }
     }
@@ -132,7 +143,7 @@ class TransferService {
             when (chooseMethod(serverConfig, logCallback)) {
                 "rsync" -> rsyncWrapper.pull(localPath, remotePath, serverConfig, pullOptions, logCallback, progressCallback, cancelToken)
                 "sftp" -> sftpClient.download(localPath, remotePath, serverConfig, pullOptions, logCallback, progressCallback, cancelToken)
-                else -> SyncResult(false, error = "未知传输方式")
+                else -> SyncResult(false, error = DeployXBundle.message("transfer.rsyncOnly.unavailable"))
             }
         }
     }
@@ -167,7 +178,7 @@ class TransferService {
             when (chooseMethod(serverConfig, logCallback)) {
                 "rsync" -> rsyncWrapper.pullFilesFrom(localBaseDir, remoteBaseDir, relativePaths, serverConfig, pullOptions, logCallback, progressCallback, cancelToken)
                 "sftp" -> sftpClient.downloadFilesFrom(localBaseDir, remoteBaseDir, relativePaths, serverConfig, pullOptions, logCallback, progressCallback, cancelToken)
-                else -> SyncResult(false, error = "未知传输方式")
+                else -> SyncResult(false, error = DeployXBundle.message("transfer.rsyncOnly.unavailable"))
             }
         }
     }
@@ -243,44 +254,37 @@ class TransferService {
                 rsyncAvailable = RsyncWrapper.isRsyncAvailable()
             }
         }
-        val userDeclinedInstall = SystemInfo.isWindows && settings.declinedRsyncAutoInstall
 
+        val decided = decideMethod(mode, rsyncAvailable)
+        if (decided == null) {
+            // 1.1.3 6.5：RSYNC_ONLY 严格契约 —— 依赖不满足时始终失败并给出修复动作，不静默降级
+            logCallback?.invoke("[ERROR] ${DeployXBundle.message("transfer.rsyncOnly.unavailable")}")
+            return "unavailable"
+        }
         return when (mode) {
             TransferMode.SFTP_ONLY -> {
                 logCallback?.invoke("[TRANSFER] SFTP_ONLY 模式，使用 SFTP 上传")
-                "sftp"
+                decided
             }
             TransferMode.RSYNC_ONLY -> {
-                if (!rsyncAvailable) {
-                    if (userDeclinedInstall) {
-                        // 用户已明确拒绝安装 rsync，降级 SFTP 而非硬失败
-                        logCallback?.invoke("[TRANSFER] 用户跳过 rsync 安装，RSYNC_ONLY 模式降级为 SFTP 上传")
-                        "sftp"
-                    } else {
-                        logCallback?.invoke("[ERROR] RSYNC_ONLY 模式下未检测到 rsync，请安装 rsync 或切换到 AUTO/SFTP_ONLY")
-                        "rsync"
-                    }
+                if (needsSshpass && !sshpassAvailable) {
+                    logCallback?.invoke(DeployXBundle.message("ssh.rsync.askpassFallback"))
                 } else {
-                    if (needsSshpass && !sshpassAvailable) {
-                        logCallback?.invoke(DeployXBundle.message("ssh.rsync.askpassFallback"))
-                    } else {
-                        logCallback?.invoke("[TRANSFER] RSYNC_ONLY 模式，使用 rsync 上传")
-                    }
-                    "rsync"
+                    logCallback?.invoke("[TRANSFER] RSYNC_ONLY 模式，使用 rsync 上传")
                 }
+                decided
             }
             TransferMode.AUTO -> {
-                if (!rsyncAvailable) {
+                if (decided == "sftp") {
                     logCallback?.invoke("[TRANSFER] 未检测到 rsync，AUTO 模式降级为 SFTP 上传")
-                    "sftp"
                 } else {
                     if (needsSshpass && !sshpassAvailable) {
                         logCallback?.invoke(DeployXBundle.message("ssh.rsync.askpassFallback"))
                     } else {
                         logCallback?.invoke("[TRANSFER] 使用 rsync 上传")
                     }
-                    "rsync"
                 }
+                decided
             }
         }
     }
@@ -289,7 +293,8 @@ class TransferService {
      * Windows 下首次未检测到 rsync 时，弹窗询问用户是否自动安装。
      *
      * - 用户选"是"：后台下载安装 rsync，成功后更新 rsyncPath 并返回 true
-     * - 用户选"否"：标记 declinedRsyncAutoInstall=true，返回 false（后续不再提示，自动降级 SFTP）
+     * - 用户选"否"：标记 declinedRsyncAutoInstall=true，返回 false。
+     *   1.1.3 6.5：AUTO 模式自动降级 SFTP；RSYNC_ONLY 模式将硬失败并提示修复动作（不再静默降级）
      *
      * 本方法在后台线程调用，通过 invokeAndWait 弹窗阻塞等待用户选择。
      */
