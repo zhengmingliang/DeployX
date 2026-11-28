@@ -157,6 +157,9 @@ class DeployService {
     ) {
         val startTime = System.currentTimeMillis()
         val server = ServerManager.getInstance().getServer(key.serverId)
+        // 1.1.3 4.2：同目标锁（实际传输时获取；预览不获取不阻断）
+        val uploadLockKey = PreflightService.TargetLocks.keyOf(key.serverId, key.remoteBaseDir)
+        val uploadLockAcquired = !dryRun && PreflightService.TargetLocks.tryAcquire(uploadLockKey)
         // 1.1.3 2.2：每组唯一终态出口 —— 结果入列、历史落库一次完成（预览不写历史），
         // 保证每组恰好产生一条终态记录（取消/异常也不例外）
         fun finalizeUploadGroup(
@@ -186,6 +189,8 @@ class DeployService {
             }
             val result = effectiveSync.copy(success = success, error = error ?: effectiveSync.error, reportGroup = reportGroup)
             results.add(result)
+            // 1.1.3 4.2：释放同目标锁（未获取过为 no-op）
+            if (uploadLockAcquired) PreflightService.TargetLocks.release(uploadLockKey)
             if (!dryRun) {
                 saveUploadGroupHistory(key, groupItems, result, duration, status, steps)
             }
@@ -198,6 +203,13 @@ class DeployService {
         if (server == null) {
             val result = finalizeUploadGroup(HistoryRecord.OperationStatus.FAILED,
                 DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
+            groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
+            return
+        }
+        // 1.1.3 4.2：同目标被占用（另一个 DeployX 任务正在写同一 serverId+target）→ 拒绝
+        if (!dryRun && !uploadLockAcquired) {
+            val result = finalizeUploadGroup(HistoryRecord.OperationStatus.FAILED,
+                DeployXBundle.message("deploy.error.targetBusy", key.serverId, key.remoteBaseDir))
             groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
             return
         }
@@ -422,6 +434,9 @@ class DeployService {
     ) {
         cancelToken?.throwIfCancelled()
         val server = ServerManager.getInstance().getServer(key.serverId)
+        // 1.1.3 4.2：同目标锁（实际拉取时获取；预览不获取不阻断）
+        val downloadLockKey = PreflightService.TargetLocks.keyOf(key.serverId, key.remoteBaseDir)
+        val downloadLockAcquired = !dryRun && PreflightService.TargetLocks.tryAcquire(downloadLockKey)
 
         val startTime = System.currentTimeMillis()
         // 1.1.3 2.2：每组唯一终态出口 —— 结果入列、历史落库一次完成（预览不写历史）
@@ -450,6 +465,8 @@ class DeployService {
             }
             val result = effectiveSync.copy(success = success, error = error ?: effectiveSync.error, reportGroup = reportGroup)
             results.add(result)
+            // 1.1.3 4.2：释放同目标锁（未获取过为 no-op）
+            if (downloadLockAcquired) PreflightService.TargetLocks.release(downloadLockKey)
             if (!dryRun) {
                 saveDownloadGroupHistory(key, groupItems, result, duration, status, steps)
             }
@@ -464,6 +481,13 @@ class DeployService {
         if (server == null) {
             val result = finalizeDownloadGroup(HistoryRecord.OperationStatus.FAILED,
                 DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
+            groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
+            return
+        }
+        // 1.1.3 4.2：同目标被占用 → 拒绝
+        if (!dryRun && !downloadLockAcquired) {
+            val result = finalizeDownloadGroup(HistoryRecord.OperationStatus.FAILED,
+                DeployXBundle.message("deploy.error.targetBusy", key.serverId, key.remoteBaseDir))
             groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
             return
         }
@@ -601,6 +625,8 @@ class DeployService {
                 reportGroup = reportGroup
             )
             results.add(result)
+            // 1.1.3 4.2：释放同目标锁（未获取过的 key 为 no-op）
+            PreflightService.TargetLocks.release(PreflightService.TargetLocks.keyOf(key.serverId, key.remoteBaseDir))
             saveGroupHistory(key, items, effectiveSync, duration, status, backupPath, steps, reportGroup)
             return result
         }
@@ -626,6 +652,13 @@ class DeployService {
             }
             // 1.1.3 3.1：预检阻断的分组不执行任何写操作
             preflightBlocked[key]?.let { error ->
+                groupLog(DeployXBundle.message("deploy.log.errorLog", error))
+                finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED, error)
+                return@forEach
+            }
+            // 1.1.3 4.2：同目标部署锁（跨面板/跨 Action 防并发写同一 serverId+target）
+            if (!PreflightService.TargetLocks.tryAcquire(PreflightService.TargetLocks.keyOf(key.serverId, key.remoteBaseDir))) {
+                val error = DeployXBundle.message("deploy.error.targetBusy", key.serverId, key.remoteBaseDir)
                 groupLog(DeployXBundle.message("deploy.log.errorLog", error))
                 finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED, error)
                 return@forEach
@@ -721,10 +754,10 @@ class DeployService {
                     cancelToken?.throwIfCancelled()
                     val backupResult = if (!key.backupSource.isNullOrBlank()) {
                         groupLog(DeployXBundle.message("deploy.log.backupConfigSource", if (needsSshConnection) 4 else 2, key.backupSource, backupDir))
-                        BackupService.doBackup(sshConnection, key.backupSource, backupDir, groupLog, cancelToken)
+                        BackupService.doBackup(sshConnection, key.backupSource, backupDir, groupLog, cancelToken, taskTag = taskId)
                     } else {
                         groupLog(DeployXBundle.message("deploy.log.backupSelectedFiles", if (needsSshConnection) 4 else 2, backupDir))
-                        BackupService.doBackupSelected(sshConnection, key.remoteBaseDir, groupItems.map { it.relativePath }, backupDir, groupLog, cancelToken)
+                        BackupService.doBackupSelected(sshConnection, key.remoteBaseDir, groupItems.map { it.relativePath }, backupDir, groupLog, cancelToken, taskTag = taskId)
                     }
                     steps["backup"] = when { !backupResult.success -> "fail"; backupResult.path != null -> "ok"; else -> "skip" }
                     if (!backupResult.success) {
@@ -950,6 +983,42 @@ class DeployService {
             }
 
         val isLocal = server.isLocal
+
+        // 1.1.3 3.1：单路径部署写操作前预检（零写操作）
+        val preflightResult = try {
+            PreflightService.getInstance().check(
+                server,
+                listOf(
+                    PreflightService.Target(
+                        localBaseDir = request.localPath,
+                        remoteBaseDir = request.remotePath,
+                        backupDir = request.backupDir,
+                        unzipDest = request.unzipDest,
+                        firstArchiveName = if (request.unzipDest.isNullOrBlank()) null else File(request.localPath).name,
+                        excludePatterns = request.excludePatterns
+                    )
+                )
+            )
+        } catch (e: Exception) {
+            LOG.warn("Preflight failed for single deploy; continuing without blocking", e)
+            null
+        }
+        if (preflightResult != null && !preflightResult.pass) {
+            val error = PreflightService.getInstance().formatFailure(preflightResult)
+            logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
+            saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+            return DeployResult(false, taskId = taskId, error = error, duration = System.currentTimeMillis() - startTime)
+        }
+
+        // 1.1.3 4.2：同目标部署锁
+        val targetLockKey = PreflightService.TargetLocks.keyOf(request.serverId, request.remotePath)
+        if (!PreflightService.TargetLocks.tryAcquire(targetLockKey)) {
+            val error = DeployXBundle.message("deploy.error.targetBusy", request.serverId, request.remotePath)
+            logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
+            saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+            return DeployResult(false, taskId = taskId, error = error, duration = System.currentTimeMillis() - startTime)
+        }
+
         // 1.1.1：单路径部署的源 / 目标语义，部署与重新执行同一规则（避免 lib/lib 嵌套）
         val syncContents = SingleDeployPaths.syncContents(request.localPath, File(request.localPath).isDirectory, request.remotePath)
         val steps = linkedMapOf<String, String>()  // 1.1.1：各步骤真实结果
@@ -1051,7 +1120,7 @@ class DeployService {
                 }
                 val backupDir = requireNotNull(request.backupDir) { "backupDir should not be null at this point" }
                 logCallback?.invoke(DeployXBundle.message("deploy.log.backupSingle", if (needsSshConnection) 4 else 2, backupSource, backupDir))
-                val backupResult = BackupService.doBackup(sshConnection, backupSource, backupDir, logCallback, cancelToken)
+                val backupResult = BackupService.doBackup(sshConnection, backupSource, backupDir, logCallback, cancelToken, taskTag = taskId)
                 steps["backup"] = when { !backupResult.success -> "fail"; backupResult.path != null -> "ok"; else -> "skip" }
                 if (backupResult.success) {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.backupSuccess", backupResult.path ?: ""))
@@ -1274,6 +1343,8 @@ class DeployService {
             )
         } finally {
             sshConnection?.disconnect()
+            // 1.1.3 4.2：释放同目标锁
+            PreflightService.TargetLocks.release(targetLockKey)
         }
     }
 

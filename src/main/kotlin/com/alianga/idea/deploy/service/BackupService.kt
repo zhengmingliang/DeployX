@@ -62,9 +62,12 @@ object BackupService {
         relativePaths: List<String>,
         backupDir: String,
         logCallback: ((String) -> Unit)? = null,
-        cancelToken: DeployCancelToken? = null
+        cancelToken: DeployCancelToken? = null,
+        /** 1.1.3 4.2：任务标识（taskId 等）——加入备份文件名，避免并发任务同秒同名碰撞 */
+        taskTag: String? = null
     ): BackupResult {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss").format(Date())
+        val tagSuffix = taskTag?.takeIf { it.isNotBlank() }?.let { "_$it" } ?: ""
 
         val candidates = relativePaths.map { it.trim('/') }.filter { it.isNotBlank() }
         // 单条复合命令批量探测存在性：O(1) 次 SSH 往返替代逐文件 test -e 的 O(N) 次往返
@@ -95,7 +98,7 @@ object BackupService {
         val safeName = if (cleanName.length > 32) cleanName.substring(0, 32) else cleanName
         // 单文件直接用其名；多文件用“首个名_nfiles”以体现批量
         val prefix = if (existingPaths.size == 1) safeName else "${safeName}_${existingPaths.size}files"
-        val backupFile = "${backupDir.trimEnd('/')}/${prefix}_bak_${timestamp}.tar.gz"
+        val backupFile = "${backupDir.trimEnd('/')}/${prefix}_bak_${timestamp}${tagSuffix}.tar.gz"
 
         // 1.1.3 2.3：备份目录创建失败必须中止（tar 会把文件写到错误位置）
         val mkdirResult = sshConnection.executeCommand("mkdir -p ${shellQuote(backupDir)}", cancelToken = cancelToken)
@@ -134,7 +137,9 @@ object BackupService {
         backupSource: String,
         backupDir: String,
         logCallback: ((String) -> Unit)? = null,
-        cancelToken: DeployCancelToken? = null
+        cancelToken: DeployCancelToken? = null,
+        /** 1.1.3 4.2：任务标识（taskId 等）——加入备份文件名，避免并发任务同秒同名碰撞 */
+        taskTag: String? = null
     ): BackupResult {
         // 检查源文件/目录是否存在
         // 1.1.3 2.3：fail-closed —— 权限错误、超时、连接中断不得被当成「首次部署」跳过备份
@@ -161,6 +166,7 @@ object BackupService {
         }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss").format(Date())
+        val tagSuffix = taskTag?.takeIf { it.isNotBlank() }?.let { "_$it" } ?: ""
         val sourceName = File(backupSource).name
         val isCompressed = sourceName.endsWith(".zip", true) ||
                 sourceName.endsWith(".tar.gz", true) ||
@@ -180,13 +186,13 @@ object BackupService {
                 lowerName.endsWith(".tar.xz") -> { baseName = sourceName.removeSuffix(".tar.xz"); ext = "tar.xz" }
                 else -> { baseName = sourceName.substringBeforeLast("."); ext = sourceName.substringAfterLast(".") }
             }
-            val backupFile = "$backupDir/${baseName}_bak_${timestamp}.$ext"
+            val backupFile = "$backupDir/${baseName}_bak_${timestamp}${tagSuffix}.$ext"
             logCallback?.invoke(DeployXBundle.message("deploy.log.archiveBackup", backupSource, backupFile))
             val copyResult = sshConnection.executeCommand("cp ${shellQuote(backupSource)} ${shellQuote(backupFile)}", cancelToken = cancelToken)
             Pair(copyResult, backupFile)
         } else {
             // 目录或非压缩文件：压缩为 tar.gz，命名统一为 {源名}_bak_{时间戳}.tar.gz
-            val tarName = "${sourceName}_bak_${timestamp}.tar.gz"
+            val tarName = "${sourceName}_bak_${timestamp}${tagSuffix}.tar.gz"
             val tarPath = "$backupDir/$tarName"
             val sourceParent = File(backupSource).parent
             logCallback?.invoke(DeployXBundle.message("deploy.log.compressBackup", backupSource, tarPath))

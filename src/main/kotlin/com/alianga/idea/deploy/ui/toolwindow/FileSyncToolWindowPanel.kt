@@ -89,6 +89,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
     /** 1.1.0：随内容页签释放，注销语言 / 服务器监听，避免泄漏 */
     override fun dispose() {
+        // 1.1.3 4.2：窗口销毁时明确取消运行中任务，避免孤儿任务继续写服务器
+        currentCancelToken?.cancel()
         languageChangeUnsubscribe()
         serverListUnsubscribe()
         panelByProject.remove(project.hashCode().toString())
@@ -248,6 +250,14 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
     /** 当前运行中任务的取消令牌（1.0.6 新增）。null 表示无任务运行。 */
     @Volatile
     private var currentCancelToken: DeployCancelToken? = null
+
+    /** 1.1.3 4.2：面板任务防重入标志（原子 CAS）——同一面板同时只能有一个未受控任务 */
+    private val taskActive = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 1.1.3 4.2：运行中禁用的执行入口（预览 / 部署 / 拉取 / 推送） */
+    private val executionEntryButtons: List<javax.swing.JComponent> by lazy {
+        listOf(previewButton, startDeployButton, pullButton, quickPushButton)
+    }
 
     // 工具栏（保留引用以便语言切换后刷新 Action 显示文本）
     private var toolbar: com.intellij.openapi.actionSystem.ActionToolbar? = null
@@ -1019,8 +1029,16 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         taskBody: (DeployCancelToken) -> T
     ) {
         val cancelToken = DeployCancelToken()
+        // 1.1.3 4.2：CAS 防重入 —— 运行中直接拒绝新任务
+        // （此前直接覆盖 currentCancelToken，会导致取消错任务/两个任务并发写同一目标）
+        if (!taskActive.compareAndSet(false, true)) {
+            appendLog(DeployXBundle.message("toolwindow.log.taskBusy"))
+            return
+        }
         currentCancelToken = cancelToken
         updateRerunEnabled()  // 1.1.1：任务运行中禁用历史「重新执行」
+        // 1.1.3 4.2：运行中禁用所有执行入口（预览/部署/拉取/推送）
+        executionEntryButtons.forEach { it.isEnabled = false }
         abortButton.isEnabled = true
         taskStartedAt = System.currentTimeMillis()
         transferNotified = false
@@ -1064,6 +1082,9 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 SwingUtilities.invokeLater {
                     abortButton.isEnabled = false
                     currentCancelToken = null
+                    // 1.1.3 4.2：释放防重入标志并恢复执行入口
+                    taskActive.set(false)
+                    executionEntryButtons.forEach { it.isEnabled = true }
                     updateRerunEnabled()
                     // 任务被终止/异常时 result 为 null：回调声明为可空参数，避免强转非空在 EDT 抛 NPE
                     onProgressDone(cancelToken, result)
