@@ -61,33 +61,13 @@ class SshCloudTerminalRunner(
     }
 
     /**
-     * 创建 TtyConnector 并注入 resize handler。
+     * 创建 TtyConnector。
      *
-     * 此方法在所有版本都存在，是更稳定的 API 扩展点。
-     * 通过在 connector 中保留对 sshTtyConnector 的引用，
-     * 实现终端窗口大小变化的同步。
+     * 1.1.3 8.2：移除原先"尝试反射注入 resize handler"的空实现块（该块从未产生任何实际调用）。
+     * resize 功能由 [SshTtyConnector.resize] 直接实现（转发 SSH PTY setPtySize），
+     * jediterm 终端在窗口尺寸变化时会自动调用 TtyConnector.resize，无需额外接线。
      */
     @Suppress("DEPRECATION")
-    override fun createTtyConnector(process: CloudTerminalProcess): com.jediterm.terminal.TtyConnector {
-        val connector = super.createTtyConnector(process)
-
-        // 确保 SshTtyConnector 能收到 resize 通知
-        // 注意：这里我们依赖 process 和 connector 的关联关系
-        // 当 terminal 触发 resize 时，CloudTerminalRunner 会通过 TtyConnector 传递
-        sshTtyConnector.let { ssh ->
-            // 通过反射尝试给 connector 注入 resize handler
-            try {
-                connector.javaClass.methods.firstOrNull {
-                    it.name.contains("resize", true) ||
-                    it.name.contains("setSize", true)
-                }?.let { method ->
-                    // 如果有直接设置大小的方法，我们不需要额外处理
-                }
-            } catch (e: Exception) {
-                // 忽略反射异常，不影响主流程
-            }
-        }
-
-        return connector
-    }
+    override fun createTtyConnector(process: CloudTerminalProcess): com.jediterm.terminal.TtyConnector =
+        super.createTtyConnector(process)
 }
