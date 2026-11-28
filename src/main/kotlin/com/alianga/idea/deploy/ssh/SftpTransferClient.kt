@@ -20,6 +20,27 @@ import java.util.*
  */
 class SftpTransferClient {
 
+    companion object {
+        /**
+         * 1.1.3 6.4：部分失败的聚合策略 —— 任一文件失败都不得整体成功；
+         * 错误信息只展示前 N 条，避免连接中断时刷屏。
+         */
+        internal const val FAILURE_DISPLAY_LIMIT = 5
+
+        internal fun formatFailure(path: String, error: String?): String =
+            path + (error?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+
+        internal fun summarizeFailures(failedPaths: List<String>): String =
+            failedPaths.take(FAILURE_DISPLAY_LIMIT).joinToString("; ") +
+                if (failedPaths.size > FAILURE_DISPLAY_LIMIT) " ...(+${failedPaths.size - FAILURE_DISPLAY_LIMIT})" else ""
+
+        internal fun partialFailureMessage(failedCount: Int, summary: String, download: Boolean): String =
+            DeployXBundle.message(
+                if (download) "ssh.sftp.downloadPartialFailed" else "ssh.sftp.uploadPartialFailed",
+                failedCount, summary
+            )
+    }
+
     fun upload(
         localPath: String,
         remotePath: String,
@@ -72,6 +93,8 @@ class SftpTransferClient {
                 var count = 0
                 var totalSize = 0L
                 val transferredFiles = mutableListOf<String>()
+                // 1.1.3 6.4：聚合每个文件的失败（路径 + 原因），任一失败都不允许整体成功
+                val failedPaths = mutableListOf<String>()
                 // 本次上传会话内已确认存在的远程目录缓存（跨 relativePaths 共享）
                 val knownDirs = mutableSetOf<String>()
 
@@ -82,21 +105,35 @@ class SftpTransferClient {
                     val source = sourceBase.resolve(relative).normalize()
                     if (!Files.exists(source)) {
                         logCallback?.invoke(DeployXBundle.message("ssh.sftp.skipLocalNotFound", source))
+                        failedPaths.add(formatFailure(source.toString(), "local file not found"))
                         return@forEach
                     }
-                    val uploaded = uploadPath(channel, sourceBase, source, remoteBase, matchers, logCallback, progressCallback, transferredFiles, cancelToken, knownDirs)
+                    val uploaded = uploadPath(channel, sourceBase, source, remoteBase, matchers, logCallback, progressCallback, transferredFiles, failedPaths, cancelToken, knownDirs)
                     count += uploaded.first
                     totalSize += uploaded.second
                 }
 
-                SyncResult(
-                    success = true,
-                    transferredFiles = count,
-                    transferredFileList = transferredFiles,
-                    totalSize = totalSize,
-                    duration = System.currentTimeMillis() - startTime,
-                    output = "SFTP uploaded $count file(s)"
-                )
+                return if (failedPaths.isEmpty()) {
+                    SyncResult(
+                        success = true,
+                        transferredFiles = count,
+                        transferredFileList = transferredFiles,
+                        totalSize = totalSize,
+                        duration = System.currentTimeMillis() - startTime,
+                        output = "SFTP uploaded $count file(s)"
+                    )
+                } else {
+                    // 1.1.3 6.4：部分文件失败 → 整体失败并携带失败清单（已上传的文件数如实展示）
+                    SyncResult(
+                        success = false,
+                        transferredFiles = count,
+                        transferredFileList = transferredFiles,
+                        totalSize = totalSize,
+                        duration = System.currentTimeMillis() - startTime,
+                        error = partialFailureMessage(failedPaths.size, summarizeFailures(failedPaths), download = false),
+                        output = "SFTP uploaded $count file(s), ${failedPaths.size} failed"
+                    )
+                }
             } finally {
                 channel.disconnect()
             }
@@ -204,6 +241,7 @@ class SftpTransferClient {
         logCallback: ((String) -> Unit)?,
         progressCallback: ((RsyncWrapper.SyncProgress) -> Unit)?,
         transferredFiles: MutableList<String> = mutableListOf(),
+        failedPaths: MutableList<String> = mutableListOf(),
         cancelToken: DeployCancelToken? = null,
         knownDirs: MutableSet<String> = mutableSetOf()
     ): Pair<Int, Long> {
@@ -217,15 +255,31 @@ class SftpTransferClient {
                     if (rel.isBlank() || isExcluded(rel, matchers)) return@forEach
                     val remotePath = joinRemotePath(remoteBase, rel)
                     if (Files.isDirectory(path)) {
-                        ensureRemoteDir(channel, remotePath, knownDirs)
+                        try {
+                            ensureRemoteDir(channel, remotePath, knownDirs)
+                        } catch (e: DeployCancelledException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 1.1.3 6.4：目录创建失败也聚合上报，不再让整棵树静默丢失
+                            logCallback?.invoke("[WARN] Cannot create remote dir: $remotePath, error: ${e.message}")
+                            failedPaths.add(formatFailure(remotePath, e.message))
+                        }
                     } else {
-                        ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
-                        logCallback?.invoke("[SFTP] $path -> $remotePath")
-                        channel.put(path.toString(), remotePath)
-                        count++
-                        totalSize += Files.size(path)
-                        transferredFiles.add(rel)
-                        progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, percentage = 100))
+                        try {
+                            ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
+                            logCallback?.invoke("[SFTP] $path -> $remotePath")
+                            channel.put(path.toString(), remotePath)
+                            count++
+                            totalSize += Files.size(path)
+                            transferredFiles.add(rel)
+                            progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, percentage = 100))
+                        } catch (e: DeployCancelledException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 1.1.3 6.4：单文件上传失败聚合上报，继续处理其余文件
+                            logCallback?.invoke("[WARN] Cannot upload file: $remotePath, error: ${e.message}")
+                            failedPaths.add(formatFailure(remotePath, e.message))
+                        }
                     }
                 }
             }
@@ -233,13 +287,20 @@ class SftpTransferClient {
             val rel = sourceBase.relativize(source).toString().replace(File.separatorChar, '/')
             if (!isExcluded(rel, matchers)) {
                 val remotePath = joinRemotePath(remoteBase, rel)
-                ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
-                logCallback?.invoke("[SFTP] $source -> $remotePath")
-                channel.put(source.toString(), remotePath)
-                count++
-                totalSize += Files.size(source)
-                transferredFiles.add(rel)
-                progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, percentage = 100))
+                try {
+                    ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
+                    logCallback?.invoke("[SFTP] $source -> $remotePath")
+                    channel.put(source.toString(), remotePath)
+                    count++
+                    totalSize += Files.size(source)
+                    transferredFiles.add(rel)
+                    progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, percentage = 100))
+                } catch (e: DeployCancelledException) {
+                    throw e
+                } catch (e: Exception) {
+                    logCallback?.invoke("[WARN] Cannot upload file: $remotePath, error: ${e.message}")
+                    failedPaths.add(formatFailure(remotePath, e.message))
+                }
             }
         }
         return count to totalSize
@@ -341,24 +402,38 @@ class SftpTransferClient {
                 var count = 0
                 var totalSize = 0L
                 val transferredFiles = mutableListOf<String>()
+                // 1.1.3 6.4：聚合每个文件的失败（路径 + 原因），任一失败都不允许整体成功
+                val failedPaths = mutableListOf<String>()
 
                 relativePaths.forEach { rawRelative ->
                     cancelToken?.throwIfCancelled()
                     val relative = rawRelative.trim('/').replace("\\", "/")
                     // 空相对路径表示“整目录拉取”：downloadPath 会递归下载 remoteBase 下的全部内容
-                    val downloaded = downloadPath(channel, localBase, remoteBase, relative, matchers, logCallback, progressCallback, transferredFiles, cancelToken)
+                    val downloaded = downloadPath(channel, localBase, remoteBase, relative, matchers, logCallback, progressCallback, transferredFiles, failedPaths, cancelToken)
                     count += downloaded.first
                     totalSize += downloaded.second
                 }
 
-                SyncResult(
-                    success = true,
-                    transferredFiles = count,
-                    transferredFileList = transferredFiles,
-                    totalSize = totalSize,
-                    duration = System.currentTimeMillis() - startTime,
-                    output = "SFTP downloaded $count file(s)"
-                )
+                return if (failedPaths.isEmpty()) {
+                    SyncResult(
+                        success = true,
+                        transferredFiles = count,
+                        transferredFileList = transferredFiles,
+                        totalSize = totalSize,
+                        duration = System.currentTimeMillis() - startTime,
+                        output = "SFTP downloaded $count file(s)"
+                    )
+                } else {
+                    SyncResult(
+                        success = false,
+                        transferredFiles = count,
+                        transferredFileList = transferredFiles,
+                        totalSize = totalSize,
+                        duration = System.currentTimeMillis() - startTime,
+                        error = partialFailureMessage(failedPaths.size, summarizeFailures(failedPaths), download = true),
+                        output = "SFTP downloaded $count file(s), ${failedPaths.size} failed"
+                    )
+                }
             } finally {
                 channel.disconnect()
             }
@@ -389,6 +464,8 @@ class SftpTransferClient {
         val remoteBase = remoteBaseDir.trimEnd('/')
         val matchers = createMatchers(options.excludePatterns)
         val transferredFiles = mutableListOf<String>()
+        // 1.1.3 6.4：预览阶段同样聚合不可访问路径，不静默跳过
+        val failedPaths = mutableListOf<String>()
         var totalSize = 0L
 
         logCallback?.invoke(DeployXBundle.message("ssh.sftp.dryRunPreview"))
@@ -405,19 +482,32 @@ class SftpTransferClient {
                     val relative = rawRelative.trim('/').replace("\\", "/")
                     // 空相对路径表示“整目录拉取”：collectRemoteFiles 会递归收集 remoteBase 下的全部文件
                     val remotePath = joinRemotePath(remoteBase, relative)
-                    collectRemoteFiles(channel, localBase, remoteBase, relative, remotePath, matchers, logCallback, transferredFiles, cancelToken) { size ->
+                    collectRemoteFiles(channel, localBase, remoteBase, relative, remotePath, matchers, logCallback, transferredFiles, failedPaths, cancelToken) { size ->
                         totalSize += size
                     }
                 }
 
-                SyncResult(
-                    success = true,
-                    transferredFiles = transferredFiles.size,
-                    transferredFileList = transferredFiles,
-                    totalSize = totalSize,
-                    duration = System.currentTimeMillis() - startTime,
-                    output = "SFTP dry-run: ${transferredFiles.size} file(s) would be downloaded"
-                )
+                return if (failedPaths.isEmpty()) {
+                    SyncResult(
+                        success = true,
+                        transferredFiles = transferredFiles.size,
+                        transferredFileList = transferredFiles,
+                        totalSize = totalSize,
+                        duration = System.currentTimeMillis() - startTime,
+                        output = "SFTP dry-run: ${transferredFiles.size} file(s) would be downloaded"
+                    )
+                } else {
+                    // 1.1.3 6.4：预览阶段也要如实报告不可访问的路径，不得静默成功
+                    SyncResult(
+                        success = false,
+                        transferredFiles = transferredFiles.size,
+                        transferredFileList = transferredFiles,
+                        totalSize = totalSize,
+                        duration = System.currentTimeMillis() - startTime,
+                        error = partialFailureMessage(failedPaths.size, summarizeFailures(failedPaths), download = true),
+                        output = "SFTP dry-run: ${transferredFiles.size} file(s) would be downloaded, ${failedPaths.size} path(s) inaccessible"
+                    )
+                }
             } finally {
                 channel.disconnect()
             }
@@ -433,6 +523,7 @@ class SftpTransferClient {
 
     /**
      * 递归收集待下载的远程文件（dry-run 用），不实际传输。
+     * 1.1.3 6.4：无法访问的路径聚合到 [failedPaths]，预览结果不得静默成功。
      */
     private fun collectRemoteFiles(
         channel: ChannelSftp,
@@ -443,6 +534,7 @@ class SftpTransferClient {
         matchers: List<PathMatcher>,
         logCallback: ((String) -> Unit)?,
         transferredFiles: MutableList<String>,
+        failedPaths: MutableList<String>,
         cancelToken: DeployCancelToken? = null,
         onSize: (Long) -> Unit
     ) {
@@ -458,7 +550,7 @@ class SftpTransferClient {
                     if (name != "." && name != "..") {
                         val subRelative = if (relative.isBlank()) name else "$relative/$name"
                         val subRemotePath = joinRemotePath(remoteBase, subRelative)
-                        collectRemoteFiles(channel, localBase, remoteBase, subRelative, subRemotePath, matchers, logCallback, transferredFiles, cancelToken, onSize)
+                        collectRemoteFiles(channel, localBase, remoteBase, subRelative, subRemotePath, matchers, logCallback, transferredFiles, failedPaths, cancelToken, onSize)
                     }
                 }
             } else {
@@ -474,11 +566,13 @@ class SftpTransferClient {
             throw e
         } catch (e: Exception) {
             logCallback?.invoke("[WARN] Cannot stat remote path, skipped: $remotePath")
+            failedPaths.add(formatFailure(remotePath, e.message))
         }
     }
 
     /**
      * 下载单个路径（文件或目录）。
+     * 1.1.3 6.4：单文件失败不再仅 WARN 后整体成功 —— 聚合到 [failedPaths]，由调用方返回失败结果。
      * @return (下载文件数量, 总大小)
      */
     private fun downloadPath(
@@ -490,6 +584,7 @@ class SftpTransferClient {
         logCallback: ((String) -> Unit)?,
         progressCallback: ((RsyncWrapper.SyncProgress) -> Unit)?,
         transferredFiles: MutableList<String> = mutableListOf(),
+        failedPaths: MutableList<String> = mutableListOf(),
         cancelToken: DeployCancelToken? = null
     ): Pair<Int, Long> {
         var count = 0
@@ -507,7 +602,7 @@ class SftpTransferClient {
                     val name = entry.filename
                     if (name != "." && name != "..") {
                         val subRelative = if (relative.isBlank()) name else "$relative/$name"
-                        val downloaded = downloadPath(channel, localBase, remoteBase, subRelative, matchers, logCallback, progressCallback, transferredFiles, cancelToken)
+                        val downloaded = downloadPath(channel, localBase, remoteBase, subRelative, matchers, logCallback, progressCallback, transferredFiles, failedPaths, cancelToken)
                         count += downloaded.first
                         totalSize += downloaded.second
                     }
@@ -530,6 +625,7 @@ class SftpTransferClient {
             throw e
         } catch (e: Exception) {
             logCallback?.invoke("[WARN] Cannot download path: $remotePath, error: ${e.message}")
+            failedPaths.add(formatFailure(remotePath, e.message))
         }
 
         return count to totalSize

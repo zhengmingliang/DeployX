@@ -10,7 +10,6 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import java.io.File
 import java.util.*
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
 /**
@@ -94,17 +93,19 @@ class DeployService {
         // 多服务器分组并行执行（每组内部串行，不同服务器并行）
         if (groups.size > 1) {
             val executor = Executors.newFixedThreadPool(groups.size.coerceAtMost(4))
-            val latch = CountDownLatch(groups.size)
-            groups.forEach { (key, groupItems) ->
+            // 1.1.3 6.4：逐组 Future.get 收集终态，任何逃逸异常都不再消失
+            val futures = groups.map { (key, groupItems) ->
                 executor.submit {
-                    try {
-                        processUploadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
-                    } finally {
-                        latch.countDown()
-                    }
+                    processUploadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
                 }
             }
-            latch.await()
+            futures.forEach { future ->
+                try {
+                    future.get()
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    LOG.error("Upload group worker failed unexpectedly", e.cause ?: e)
+                }
+            }
             executor.shutdown()
         } else {
             groups.forEach { (key, groupItems) ->
@@ -340,17 +341,19 @@ class DeployService {
         // 多服务器分组并行执行（每组内部串行，不同服务器并行）
         if (groups.size > 1) {
             val executor = Executors.newFixedThreadPool(groups.size.coerceAtMost(4))
-            val latch = CountDownLatch(groups.size)
-            groups.forEach { (key, groupItems) ->
+            // 1.1.3 6.4：逐组 Future.get 收集终态，任何逃逸异常都不再消失
+            val futures = groups.map { (key, groupItems) ->
                 executor.submit {
-                    try {
-                        processDownloadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
-                    } finally {
-                        latch.countDown()
-                    }
+                    processDownloadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
                 }
             }
-            latch.await()
+            futures.forEach { future ->
+                try {
+                    future.get()
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    LOG.error("Download group worker failed unexpectedly", e.cause ?: e)
+                }
+            }
             executor.shutdown()
         } else {
             groups.forEach { (key, groupItems) ->
