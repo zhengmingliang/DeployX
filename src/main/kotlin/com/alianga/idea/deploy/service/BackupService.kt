@@ -18,6 +18,39 @@ object BackupService {
     data class UnzipResult(val success: Boolean, val error: String? = null)
 
     /**
+     * 1.1.3（docs/1.1.3-预计增强.md 2.3）：备份源存在性检查三态。
+     * 只有明确的「不存在」才允许跳过备份（视为首次部署）；检查本身失败必须 fail-closed，
+     * 避免「启用备份」被权限错误、超时或连接中断静默绕过。
+     */
+    enum class SourceCheck { EXISTS, NOT_FOUND, CHECK_FAILED }
+
+    /**
+     * 分类存在性检查结果：
+     * - 命令成功 → EXISTS
+     * - 命令已在远端 shell 执行且退出码为 1 → NOT_FOUND（test -e 为假 / cd 失败 / 候选全不存在）
+     * - 其余（会话未连接、超时、异常退出码 -1、shell 错误 ≥2）→ CHECK_FAILED
+     */
+    internal fun classifySourceCheck(result: SshConnection.CommandResult): SourceCheck = when {
+        result.success -> SourceCheck.EXISTS
+        result.exitCode == 1 -> SourceCheck.NOT_FOUND
+        else -> SourceCheck.CHECK_FAILED
+    }
+
+    /** 1.1.3 2.3：CHECK_FAILED 时的统一错误文案（fail-closed） */
+    internal fun checkFailedError(source: String, result: SshConnection.CommandResult): String =
+        DeployXBundle.message(
+            "deploy.error.backupCheckFailed", source,
+            result.error.ifBlank { "exit code ${result.exitCode}" }
+        )
+
+    /** 1.1.3 2.3：准备目录（mkdir -p）失败必须中止，避免备份/解压落到错误路径 */
+    internal fun prepareDirError(dir: String, result: SshConnection.CommandResult): String =
+        DeployXBundle.message(
+            "deploy.error.backupDirPrepareFailed", dir,
+            result.error.ifBlank { "exit code ${result.exitCode}" }
+        )
+
+    /**
      * 将本次选择的多个远程文件/目录打成一个 tar.gz 备份包。
      *
      * 备份命名规则：以备份文件/目录名（取首个相对路径的末段名，可截断）为前缀 + _bak + 日期，
@@ -35,10 +68,18 @@ object BackupService {
 
         val candidates = relativePaths.map { it.trim('/') }.filter { it.isNotBlank() }
         // 单条复合命令批量探测存在性：O(1) 次 SSH 往返替代逐文件 test -e 的 O(N) 次往返
+        // 1.1.3 2.3：检查失败（连接中断/超时/shell 错误）fail-closed，不得当作首次部署跳过备份
         val checkCmd = buildExistenceCheckCommand(remoteBaseDir, candidates)
-        val existingPaths = if (checkCmd == null) emptyList() else {
+        val existingPaths: List<String> = if (checkCmd == null) emptyList() else {
             val checkResult = sshConnection.executeCommand(checkCmd, cancelToken = cancelToken)
-            parseExistingPaths(checkResult, candidates)
+            when (classifySourceCheck(checkResult)) {
+                SourceCheck.CHECK_FAILED -> {
+                    val error = checkFailedError(remoteBaseDir, checkResult)
+                    logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
+                    return BackupResult(false, error = error)
+                }
+                else -> parseExistingPaths(checkResult, candidates)
+            }
         }
 
         if (existingPaths.isEmpty()) {
@@ -56,7 +97,13 @@ object BackupService {
         val prefix = if (existingPaths.size == 1) safeName else "${safeName}_${existingPaths.size}files"
         val backupFile = "${backupDir.trimEnd('/')}/${prefix}_bak_${timestamp}.tar.gz"
 
-        sshConnection.executeCommand("mkdir -p ${shellQuote(backupDir)}", cancelToken = cancelToken)
+        // 1.1.3 2.3：备份目录创建失败必须中止（tar 会把文件写到错误位置）
+        val mkdirResult = sshConnection.executeCommand("mkdir -p ${shellQuote(backupDir)}", cancelToken = cancelToken)
+        if (!mkdirResult.success) {
+            val error = prepareDirError(backupDir, mkdirResult)
+            logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
+            return BackupResult(false, error = error)
+        }
 
         logCallback?.invoke(DeployXBundle.message("deploy.log.compressingBackup", existingPaths.size, backupFile))
         existingPaths.forEach { logCallback?.invoke("  $it") }
@@ -90,14 +137,28 @@ object BackupService {
         cancelToken: DeployCancelToken? = null
     ): BackupResult {
         // 检查源文件/目录是否存在
+        // 1.1.3 2.3：fail-closed —— 权限错误、超时、连接中断不得被当成「首次部署」跳过备份
         val checkResult = sshConnection.executeCommand("test -e ${shellQuote(backupSource)}", cancelToken = cancelToken)
-        if (!checkResult.success) {
-            logCallback?.invoke(DeployXBundle.message("deploy.log.skipBackupSourceNotFound", backupSource))
-            return BackupResult(true, null)
+        when (classifySourceCheck(checkResult)) {
+            SourceCheck.NOT_FOUND -> {
+                logCallback?.invoke(DeployXBundle.message("deploy.log.skipBackupSourceNotFound", backupSource))
+                return BackupResult(true, null)
+            }
+            SourceCheck.CHECK_FAILED -> {
+                val error = checkFailedError(backupSource, checkResult)
+                logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
+                return BackupResult(false, error = error)
+            }
+            SourceCheck.EXISTS -> { /* 继续备份 */ }
         }
 
-        // 确保备份目录存在
-        sshConnection.executeCommand("mkdir -p ${shellQuote(backupDir)}", cancelToken = cancelToken)
+        // 确保备份目录存在（1.1.3 2.3：mkdir 失败必须中止）
+        val mkdirResult = sshConnection.executeCommand("mkdir -p ${shellQuote(backupDir)}", cancelToken = cancelToken)
+        if (!mkdirResult.success) {
+            val error = prepareDirError(backupDir, mkdirResult)
+            logCallback?.invoke(DeployXBundle.message("deploy.log.errorLog", error))
+            return BackupResult(false, error = error)
+        }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss").format(Date())
         val sourceName = File(backupSource).name
@@ -185,7 +246,11 @@ object BackupService {
             else -> "$cmd ${shellQuote(zipPath)} -C ${shellQuote(destDir)}"
         }
 
-        sshConnection.executeCommand("mkdir -p ${shellQuote(destDir)}", cancelToken = cancelToken)
+        // 1.1.3 2.3：解压目标目录创建失败必须中止，不再忽略
+        val mkdirResult = sshConnection.executeCommand("mkdir -p ${shellQuote(destDir)}", cancelToken = cancelToken)
+        if (!mkdirResult.success) {
+            return UnzipResult(false, error = prepareDirError(destDir, mkdirResult))
+        }
 
         val result = sshConnection.executeCommand(extractCmd, cancelToken = cancelToken)
         return if (result.success) {
