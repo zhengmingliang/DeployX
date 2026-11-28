@@ -27,6 +27,9 @@ class SftpTransferClient {
          */
         internal const val FAILURE_DISPLAY_LIMIT = 5
 
+        /** 1.1.3 5.4：SFTP 分块传输块大小（64KB）——逐块检查取消并上报进度 */
+        internal const val CHUNK_SIZE = 64 * 1024
+
         internal fun formatFailure(path: String, error: String?): String =
             path + (error?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
 
@@ -268,11 +271,11 @@ class SftpTransferClient {
                         try {
                             ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
                             logCallback?.invoke("[SFTP] $path -> $remotePath")
-                            channel.put(path.toString(), remotePath)
+                            putWithProgress(channel, path, remotePath, rel, progressCallback, cancelToken)
                             count++
                             totalSize += Files.size(path)
                             transferredFiles.add(rel)
-                            progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, percentage = 100))
+                            progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, transferredBytes = Files.size(path), percentage = 100))
                         } catch (e: DeployCancelledException) {
                             throw e
                         } catch (e: Exception) {
@@ -290,11 +293,11 @@ class SftpTransferClient {
                 try {
                     ensureRemoteDir(channel, remotePath.substringBeforeLast('/', remoteBase), knownDirs)
                     logCallback?.invoke("[SFTP] $source -> $remotePath")
-                    channel.put(source.toString(), remotePath)
+                    putWithProgress(channel, source, remotePath, rel, progressCallback, cancelToken)
                     count++
                     totalSize += Files.size(source)
                     transferredFiles.add(rel)
-                    progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, percentage = 100))
+                    progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = rel, transferredBytes = Files.size(source), percentage = 100))
                 } catch (e: DeployCancelledException) {
                     throw e
                 } catch (e: Exception) {
@@ -329,6 +332,93 @@ class SftpTransferClient {
             }
             knownDirs.add(current)
         }
+    }
+
+    /**
+     * 1.1.3 5.4：分块上传 —— 逐块检查取消令牌并上报真实字节进度。
+     * 此前 channel.put(path, remotePath) 单文件期间无法更新进度、无法响应取消。
+     */
+    private fun putWithProgress(
+        channel: ChannelSftp,
+        localPath: Path,
+        remotePath: String,
+        currentFile: String,
+        progressCallback: ((RsyncWrapper.SyncProgress) -> Unit)?,
+        cancelToken: DeployCancelToken?
+    ) {
+        val totalSize = Files.size(localPath)
+        val out = channel.put(remotePath, ChannelSftp.OVERWRITE)
+        try {
+            Files.newInputStream(localPath).use { src ->
+                val buf = ByteArray(CHUNK_SIZE)
+                var written = 0L
+                while (true) {
+                    cancelToken?.throwIfCancelled()
+                    val n = src.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    written += n
+                    progressCallback?.invoke(
+                        RsyncWrapper.SyncProgress(
+                            currentFile = currentFile,
+                            transferredBytes = written,
+                            percentage = if (totalSize > 0) ((written * 100) / totalSize).toInt().coerceIn(0, 100) else 0
+                        )
+                    )
+                }
+                out.flush()
+            }
+        } catch (e: Throwable) {
+            runCatching { out.close() }
+            throw e
+        }
+        out.close()
+    }
+
+    /**
+     * 1.1.3 5.4：分块下载 —— 逐块检查取消令牌并上报真实字节进度。
+     * 此前 channel.get(remotePath, local) 单文件期间无法更新进度、无法响应取消。
+     */
+    private fun getWithProgress(
+        channel: ChannelSftp,
+        remotePath: String,
+        localPath: Path,
+        totalSize: Long,
+        currentFile: String,
+        progressCallback: ((RsyncWrapper.SyncProgress) -> Unit)?,
+        cancelToken: DeployCancelToken?
+    ) {
+        val input = channel.get(remotePath)
+        val out = Files.newOutputStream(
+            localPath,
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+            java.nio.file.StandardOpenOption.WRITE
+        )
+        try {
+            val buf = ByteArray(CHUNK_SIZE)
+            var read = 0L
+            while (true) {
+                cancelToken?.throwIfCancelled()
+                val n = input.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                read += n
+                progressCallback?.invoke(
+                    RsyncWrapper.SyncProgress(
+                        currentFile = currentFile,
+                        transferredBytes = read,
+                        percentage = if (totalSize > 0) ((read * 100) / totalSize).toInt().coerceIn(0, 100) else 0
+                    )
+                )
+            }
+            out.flush()
+        } catch (e: Throwable) {
+            runCatching { out.close() }
+            throw e
+        }
+        out.close()
+        input.close()
     }
 
     private fun joinRemotePath(base: String, relative: String): String {
@@ -614,11 +704,12 @@ class SftpTransferClient {
                     // 确保本地目录存在
                     Files.createDirectories(localPath.parent)
                     logCallback?.invoke("[SFTP] $remotePath -> $localPath")
-                    channel.get(remotePath, localPath.toString())
+                    // 1.1.3 5.4：分块下载，逐块检查取消并上报字节进度
+                    getWithProgress(channel, remotePath, localPath, attrs.size, relative, progressCallback, cancelToken)
                     count++
                     totalSize += attrs.size
                     transferredFiles.add(relative)
-                    progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = relative, percentage = 100))
+                    progressCallback?.invoke(RsyncWrapper.SyncProgress(currentFile = relative, transferredBytes = attrs.size, percentage = 100))
                 }
             }
         } catch (e: DeployCancelledException) {

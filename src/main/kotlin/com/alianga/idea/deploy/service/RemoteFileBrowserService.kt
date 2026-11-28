@@ -402,12 +402,41 @@ class RemoteFileBrowserService : Disposable {
 
         /**
          * 读取远程文本文件内容（UTF-8）。
+         *
+         * 1.1.3 5.4：先 stat 再拒绝超限文件（此前先 readBytes() 整体读入内存后才检查大小），
+         * 读取过程再加硬限制兜底——超限文件不会完整进入内存。
          */
         fun readFileText(path: String): String = withRetry {
             if (!ensureConnected()) throw IOException("SFTP channel not connected")
             val ch = channel ?: throw IOException("SFTP channel is null")
+            // 1) 先 stat：超限直接拒绝
+            val attrs = runCatching { ch.stat(path) }.getOrNull()
+            val remoteSize = attrs?.size?.toLong()
+            if (remoteSize != null && remoteSize > MAX_EDITOR_SIZE) {
+                throw IOException(
+                    "File is too large (${RemoteFileEntry.formatSize(remoteSize)}) to open in editor " +
+                        "(limit ${RemoteFileEntry.formatSize(MAX_EDITOR_SIZE)}). Use download instead."
+                )
+            }
+            // 2) 分块读取 + 硬限制兜底（stat 缺失 / 文件在读期间增长）
             val stream = ch.get(path) ?: throw IOException("Cannot open remote file: $path")
-            return stream.use { it.readBytes().toString(Charsets.UTF_8) }
+            return stream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                var read = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    read += n
+                    if (read > MAX_EDITOR_SIZE) {
+                        throw IOException(
+                            "File exceeds editor size limit (${RemoteFileEntry.formatSize(MAX_EDITOR_SIZE)}). Use download instead."
+                        )
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.toString("UTF-8")
+            }
         }
 
         /**

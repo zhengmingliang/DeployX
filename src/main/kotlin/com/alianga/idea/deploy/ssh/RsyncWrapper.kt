@@ -61,6 +61,103 @@ class RsyncWrapper {
         }
     }
 
+    /** rsync 进程执行结果（1.1.3 5.4：统一读循环的产物） */
+    internal class RsyncProcessResult(
+        val exitCode: Int,
+        val output: String,
+        val transferredFiles: List<String>,
+        val totalSize: Long
+    )
+
+    /** 队列末尾哨兵：标识输出流 EOF（与 timeout 的 null 区分） */
+    private val EOF_MARKER = Any()
+
+    /**
+     * 1.1.3 5.4：rsync 进程统一读循环 —— 独立读取线程 + 主循环 100ms 超时轮询。
+     *
+     * 修复阻塞盲区：此前 `reader.readLine()` 在进程无输出时无限阻塞，
+     * 取消令牌永远不会被检查；现在主循环每 100ms 检查一次取消令牌，
+     * 网络挂起 / 无输出的场景下取消依然即时生效。异常路径强制销毁子进程。
+     */
+    internal fun runRsyncProcess(
+        cmd: List<String>,
+        auth: AuthContext,
+        cancelToken: DeployCancelToken?,
+        logCallback: ((String) -> Unit)?,
+        progressCallback: ((SyncProgress) -> Unit)?
+    ): RsyncProcessResult {
+        val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+        auth.environment.forEach { (k, v) -> pb.environment()[k] = v }
+        val proc = pb.start()
+
+        val queue = java.util.concurrent.LinkedBlockingQueue<Any>()
+        val watcher = Thread {
+            try {
+                BufferedReader(InputStreamReader(proc.inputStream)).forEachLine { queue.put(it) }
+            } catch (_: Exception) {
+                // 进程被销毁时流关闭，读线程自然退出
+            }
+            queue.put(EOF_MARKER)
+        }
+        watcher.isDaemon = true
+        watcher.start()
+
+        val outputBuilder = StringBuilder()
+        val transferredFileList = mutableListOf<String>()
+        var totalSize = 0L
+        try {
+            while (true) {
+                // 无输出时也能即时响应取消（此前阻塞在 readLine 上无法检查）
+                cancelToken?.throwIfCancelled()
+                when (val item = queue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    EOF_MARKER -> break
+                    null -> continue
+                    else -> {
+                        val currentLine = item as String
+                        outputBuilder.appendLine(currentLine)
+                        logCallback?.invoke(currentLine)
+
+                        // 解析进度信息
+                        parseProgressLine(currentLine)?.let { progressCallback?.invoke(it) }
+
+                        // 收集传输的文件列表：优先用 --out-format 定界行精确提取文件名，
+                        // 无定界行时回退到 isFileTransferLine 启发式（兼容用户自定义 rsyncOptions）。
+                        val outFormatName = extractOutFormatFileName(currentLine)
+                        if (outFormatName != null) {
+                            transferredFileList.add(outFormatName)
+                        } else if (isFileTransferLine(currentLine)) {
+                            transferredFileList.add(currentLine.trim())
+                        }
+
+                        // 统计传输文件大小
+                        if (currentLine.contains("sent ") && currentLine.contains("received ") &&
+                            currentLine.contains("bytes")
+                        ) {
+                            val sentMatch = Regex("sent (\\d+) bytes").find(currentLine)
+                            val receivedMatch = Regex("received (\\d+) bytes").find(currentLine)
+                            if (sentMatch != null && receivedMatch != null) {
+                                totalSize = (sentMatch.groupValues[1].toLongOrNull() ?: 0L) +
+                                        (receivedMatch.groupValues[1].toLongOrNull() ?: 0L)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            // 取消/异常：强制销毁子进程（读取线程随流关闭自行退出）
+            runCatching { proc.destroyForcibly() }
+            throw e
+        }
+
+        // 输出已 EOF：等待进程退出（带上限，超时强杀，避免 waitFor 无限阻塞）
+        val exited = proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+        if (!exited) {
+            runCatching { proc.destroyForcibly() }
+            proc.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        return RsyncProcessResult(proc.exitValue(), outputBuilder.toString(), transferredFileList, totalSize)
+    }
+
     /**
      * 执行 rsync 同步
      * @param logCallback 实时日志回调，每行输出都会调用
@@ -78,7 +175,6 @@ class RsyncWrapper {
         val startTime = System.currentTimeMillis()
 
         val auth = prepareAuthContext(serverConfig)
-        var process: Process? = null
         try {
             // 验证本地路径
             val localFile = File(localPath)
@@ -94,82 +190,34 @@ class RsyncWrapper {
             LOG.info("Executing rsync: ${com.alianga.idea.deploy.util.SecretRedactor.redact(maskPassword(cmd).joinToString(" "))}")
             logCallback?.invoke("[CMD] $cmdStr")
 
-            // 执行命令
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            auth.environment.forEach { (k, v) -> pb.environment()[k] = v }
-            process = pb.start()
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val outputBuilder = StringBuilder()
-            var totalSize = 0L
-            val transferredFileList = mutableListOf<String>()
-
-            // 读取输出并解析进度
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                cancelToken?.throwIfCancelled()
-                val currentLine = line ?: continue
-                outputBuilder.appendLine(currentLine)
-
-                // 实时日志回调 - 每行输出都通知
-                logCallback?.invoke(currentLine)
-
-                // 解析进度信息
-                val progress = parseProgressLine(currentLine)
-                if (progress != null) {
-                    progressCallback?.invoke(progress)
-                }
-
-                // 收集传输的文件列表：优先用 --out-format 定界行精确提取文件名，
-                // 无定界行时回退到 isFileTransferLine 启发式（兼容用户自定义 rsyncOptions）。
-                val outFormatName = extractOutFormatFileName(currentLine)
-                if (outFormatName != null) {
-                    transferredFileList.add(outFormatName)
-                } else if (isFileTransferLine(currentLine)) {
-                    transferredFileList.add(currentLine.trim())
-                }
-
-                // 统计传输文件大小
-                if (currentLine.contains("sent ") && currentLine.contains("received ") &&
-                    currentLine.contains("bytes")
-                ) {
-                    val sentMatch = Regex("sent (\\d+) bytes").find(currentLine)
-                    val receivedMatch = Regex("received (\\d+) bytes").find(currentLine)
-                    if (sentMatch != null && receivedMatch != null) {
-                        totalSize = (sentMatch.groupValues[1].toLongOrNull() ?: 0L) +
-                                (receivedMatch.groupValues[1].toLongOrNull() ?: 0L)
-                    }
-                }
-            }
-
-            val exitCode = process.waitFor()
+            // 1.1.3 5.4：统一读循环（独立读取线程 + 取消轮询），无输出时取消依然生效
+            val processResult = runRsyncProcess(cmd, auth, cancelToken, logCallback, progressCallback)
             val duration = System.currentTimeMillis() - startTime
 
-            return if (exitCode == 0) {
+            return if (processResult.exitCode == 0) {
                 logCallback?.invoke(DeployXBundle.message("ssh.rsync.completed", duration))
                 SyncResult(
                     success = true,
-                    transferredFiles = transferredFileList.size,
-                    transferredFileList = transferredFileList,
-                    totalSize = totalSize,
+                    transferredFiles = processResult.transferredFiles.size,
+                    transferredFileList = processResult.transferredFiles,
+                    totalSize = processResult.totalSize,
                     duration = duration,
-                    output = outputBuilder.toString()
+                    output = processResult.output
                 )
             } else {
-                val errMsg = DeployXBundle.message("ssh.rsync.executionFailed", exitCode)
+                val errMsg = DeployXBundle.message("ssh.rsync.executionFailed", processResult.exitCode)
                 logCallback?.invoke("[ERROR] $errMsg")
                 SyncResult(
                     success = false,
-                    transferredFiles = transferredFileList.size,
-                    transferredFileList = transferredFileList,
+                    transferredFiles = processResult.transferredFiles.size,
+                    transferredFileList = processResult.transferredFiles,
                     duration = duration,
                     error = errMsg,
-                    output = outputBuilder.toString()
+                    output = processResult.output
                 )
             }
         } catch (e: DeployCancelledException) {
-            // 用户终止：强制销毁 rsync 子进程
-            runCatching { process?.destroyForcibly() }
+            // 用户终止（子进程已由统一读循环强制销毁）
             logCallback?.invoke(DeployXBundle.message("toolwindow.log.aborted"))
             return SyncResult(
                 success = false,
@@ -213,7 +261,6 @@ class RsyncWrapper {
         val startTime = System.currentTimeMillis()
 
         val auth = prepareAuthContext(serverConfig)
-        var process: Process? = null
         try {
             // 确保本地目录存在
             val localDir = File(localPath).parentFile
@@ -227,77 +274,33 @@ class RsyncWrapper {
             LOG.info("Executing rsync pull: ${com.alianga.idea.deploy.util.SecretRedactor.redact(cmdStr)}")
             logCallback?.invoke("[CMD] PULL: $cmdStr")
 
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            auth.environment.forEach { (k, v) -> pb.environment()[k] = v }
-            process = pb.start()
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val outputBuilder = StringBuilder()
-            var totalSize = 0L
-            val transferredFileList = mutableListOf<String>()
-
-            // 读取输出并解析进度
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                cancelToken?.throwIfCancelled()
-                val currentLine = line ?: continue
-                outputBuilder.appendLine(currentLine)
-                logCallback?.invoke(currentLine)
-
-                val progress = parseProgressLine(currentLine)
-                if (progress != null) {
-                    progressCallback?.invoke(progress)
-                }
-
-                // 收集传输的文件列表：优先用 --out-format 定界行精确提取文件名，
-                // 无定界行时回退到 isFileTransferLine 启发式（兼容用户自定义 rsyncOptions）。
-                val outFormatName = extractOutFormatFileName(currentLine)
-                if (outFormatName != null) {
-                    transferredFileList.add(outFormatName)
-                } else if (isFileTransferLine(currentLine)) {
-                    transferredFileList.add(currentLine.trim())
-                }
-
-                // 统计传输文件大小
-                if (currentLine.contains("sent ") && currentLine.contains("received ") &&
-                    currentLine.contains("bytes")
-                ) {
-                    val sentMatch = Regex("sent (\\d+) bytes").find(currentLine)
-                    val receivedMatch = Regex("received (\\d+) bytes").find(currentLine)
-                    if (sentMatch != null && receivedMatch != null) {
-                        totalSize = (sentMatch.groupValues[1].toLongOrNull() ?: 0L) +
-                                (receivedMatch.groupValues[1].toLongOrNull() ?: 0L)
-                    }
-                }
-            }
-
-            val exitCode = process.waitFor()
+            // 1.1.3 5.4：统一读循环（独立读取线程 + 取消轮询），无输出时取消依然生效
+            val processResult = runRsyncProcess(cmd, auth, cancelToken, logCallback, progressCallback)
             val duration = System.currentTimeMillis() - startTime
 
-            return if (exitCode == 0) {
+            return if (processResult.exitCode == 0) {
                 logCallback?.invoke(DeployXBundle.message("ssh.rsync.pullCompleted", duration))
                 SyncResult(
                     success = true,
-                    transferredFiles = transferredFileList.size,
-                    transferredFileList = transferredFileList,
-                    totalSize = totalSize,
+                    transferredFiles = processResult.transferredFiles.size,
+                    transferredFileList = processResult.transferredFiles,
+                    totalSize = processResult.totalSize,
                     duration = duration,
-                    output = outputBuilder.toString()
+                    output = processResult.output
                 )
             } else {
-                val errMsg = DeployXBundle.message("ssh.rsync.pullFailed", exitCode)
+                val errMsg = DeployXBundle.message("ssh.rsync.pullFailed", processResult.exitCode)
                 logCallback?.invoke("[ERROR] $errMsg")
                 SyncResult(
                     success = false,
-                    transferredFiles = transferredFileList.size,
-                    transferredFileList = transferredFileList,
+                    transferredFiles = processResult.transferredFiles.size,
+                    transferredFileList = processResult.transferredFiles,
                     duration = duration,
                     error = errMsg,
-                    output = outputBuilder.toString()
+                    output = processResult.output
                 )
             }
         } catch (e: DeployCancelledException) {
-            runCatching { process?.destroyForcibly() }
             logCallback?.invoke(DeployXBundle.message("toolwindow.log.aborted"))
             return SyncResult(
                 success = false,
@@ -343,7 +346,6 @@ class RsyncWrapper {
         // 避免 Windows 下与 cygwin rsync 的 stdin 交互出现编码/阻塞问题；
         // 使用完毕后自动删除。
         val filesFromTemp = File.createTempFile("deployx_files_from_", ".txt").apply { deleteOnExit() }
-        var process: Process? = null
         try {
             filesFromTemp.outputStream().use { output ->
                 relativePaths.forEach { path ->
@@ -371,64 +373,25 @@ class RsyncWrapper {
             logCallback?.invoke("[FILES-FROM]")
             relativePaths.forEach { logCallback?.invoke("  $it") }
 
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            auth.environment.forEach { (k, v) -> pb.environment()[k] = v }
-            process = pb.start()
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val outputBuilder = StringBuilder()
-            var totalSize = 0L
-            val transferredFileList = mutableListOf<String>()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                cancelToken?.throwIfCancelled()
-                val currentLine = line ?: continue
-                outputBuilder.appendLine(currentLine)
-                logCallback?.invoke(currentLine)
-
-                val progress = parseProgressLine(currentLine)
-                if (progress != null) {
-                    progressCallback?.invoke(progress)
-                }
-
-                // 收集传输的文件列表：优先用 --out-format 定界行精确提取文件名，
-                // 无定界行时回退到 isFileTransferLine 启发式（兼容用户自定义 rsyncOptions）。
-                val outFormatName = extractOutFormatFileName(currentLine)
-                if (outFormatName != null) {
-                    transferredFileList.add(outFormatName)
-                } else if (isFileTransferLine(currentLine)) {
-                    transferredFileList.add(currentLine.trim())
-                }
-
-                if (currentLine.contains("sent ") && currentLine.contains("received ") && currentLine.contains("bytes")) {
-                    val sentMatch = Regex("sent (\\d+) bytes").find(currentLine)
-                    val receivedMatch = Regex("received (\\d+) bytes").find(currentLine)
-                    if (sentMatch != null && receivedMatch != null) {
-                        totalSize = (sentMatch.groupValues[1].toLongOrNull() ?: 0L) +
-                                (receivedMatch.groupValues[1].toLongOrNull() ?: 0L)
-                    }
-                }
-            }
-
-            val exitCode = process.waitFor()
+            // 1.1.3 5.4：统一读循环（独立读取线程 + 取消轮询），无输出时取消依然生效
+            val processResult = runRsyncProcess(cmd, auth, cancelToken, logCallback, progressCallback)
             val duration = System.currentTimeMillis() - startTime
-            return if (exitCode == 0) {
+            return if (processResult.exitCode == 0) {
                 logCallback?.invoke(DeployXBundle.message("ssh.rsync.filesFromCompleted", duration))
                 SyncResult(
                     success = true,
-                    transferredFiles = transferredFileList.size,
-                    transferredFileList = transferredFileList,
-                    totalSize = totalSize,
+                    transferredFiles = processResult.transferredFiles.size,
+                    transferredFileList = processResult.transferredFiles,
+                    totalSize = processResult.totalSize,
                     duration = duration,
-                    output = outputBuilder.toString()
+                    output = processResult.output
                 )
             } else {
-                val errMsg = DeployXBundle.message("ssh.rsync.filesFromFailed", exitCode)
+                val errMsg = DeployXBundle.message("ssh.rsync.filesFromFailed", processResult.exitCode)
                 logCallback?.invoke("[ERROR] $errMsg")
-                SyncResult(false, transferredFiles = transferredFileList.size, transferredFileList = transferredFileList, duration = duration, error = errMsg, output = outputBuilder.toString())
+                SyncResult(false, transferredFiles = processResult.transferredFiles.size, transferredFileList = processResult.transferredFiles, duration = duration, error = errMsg, output = processResult.output)
             }
         } catch (e: DeployCancelledException) {
-            runCatching { process?.destroyForcibly() }
             logCallback?.invoke(DeployXBundle.message("toolwindow.log.aborted"))
             return SyncResult(
                 success = false,
@@ -537,7 +500,6 @@ class RsyncWrapper {
         // 避免 Windows 下与 cygwin rsync 的 stdin 交互出现编码/阻塞问题；
         // 使用完毕后自动删除。
         val filesFromTemp = File.createTempFile("deployx_files_from_pull_", ".txt").apply { deleteOnExit() }
-        var process: Process? = null
         try {
             filesFromTemp.outputStream().use { output ->
                 filePaths.forEach { path ->
@@ -565,64 +527,25 @@ class RsyncWrapper {
             logCallback?.invoke("[FILES-FROM]")
             filePaths.forEach { logCallback?.invoke("  $it") }
 
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            auth.environment.forEach { (k, v) -> pb.environment()[k] = v }
-            process = pb.start()
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val outputBuilder = StringBuilder()
-            var totalSize = 0L
-            val transferredFileList = mutableListOf<String>()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                cancelToken?.throwIfCancelled()
-                val currentLine = line ?: continue
-                outputBuilder.appendLine(currentLine)
-                logCallback?.invoke(currentLine)
-
-                val progress = parseProgressLine(currentLine)
-                if (progress != null) {
-                    progressCallback?.invoke(progress)
-                }
-
-                // 收集传输的文件列表：优先用 --out-format 定界行精确提取文件名，
-                // 无定界行时回退到 isFileTransferLine 启发式（兼容用户自定义 rsyncOptions）。
-                val outFormatName = extractOutFormatFileName(currentLine)
-                if (outFormatName != null) {
-                    transferredFileList.add(outFormatName)
-                } else if (isFileTransferLine(currentLine)) {
-                    transferredFileList.add(currentLine.trim())
-                }
-
-                if (currentLine.contains("sent ") && currentLine.contains("received ") && currentLine.contains("bytes")) {
-                    val sentMatch = Regex("sent (\\d+) bytes").find(currentLine)
-                    val receivedMatch = Regex("received (\\d+) bytes").find(currentLine)
-                    if (sentMatch != null && receivedMatch != null) {
-                        totalSize = (sentMatch.groupValues[1].toLongOrNull() ?: 0L) +
-                                (receivedMatch.groupValues[1].toLongOrNull() ?: 0L)
-                    }
-                }
-            }
-
-            val exitCode = process.waitFor()
+            // 1.1.3 5.4：统一读循环（独立读取线程 + 取消轮询），无输出时取消依然生效
+            val processResult = runRsyncProcess(cmd, auth, cancelToken, logCallback, progressCallback)
             val duration = System.currentTimeMillis() - startTime
-            return if (exitCode == 0) {
+            return if (processResult.exitCode == 0) {
                 logCallback?.invoke(DeployXBundle.message("ssh.rsync.pullFilesFromCompleted", duration))
                 SyncResult(
                     success = true,
-                    transferredFiles = transferredFileList.size,
-                    transferredFileList = transferredFileList,
-                    totalSize = totalSize,
+                    transferredFiles = processResult.transferredFiles.size,
+                    transferredFileList = processResult.transferredFiles,
+                    totalSize = processResult.totalSize,
                     duration = duration,
-                    output = outputBuilder.toString()
+                    output = processResult.output
                 )
             } else {
-                val errMsg = DeployXBundle.message("ssh.rsync.pullFilesFromFailed", exitCode)
+                val errMsg = DeployXBundle.message("ssh.rsync.pullFilesFromFailed", processResult.exitCode)
                 logCallback?.invoke("[ERROR] $errMsg")
-                SyncResult(false, transferredFiles = transferredFileList.size, transferredFileList = transferredFileList, duration = duration, error = errMsg, output = outputBuilder.toString())
+                SyncResult(false, transferredFiles = processResult.transferredFiles.size, transferredFileList = processResult.transferredFiles, duration = duration, error = errMsg, output = processResult.output)
             }
         } catch (e: DeployCancelledException) {
-            runCatching { process?.destroyForcibly() }
             logCallback?.invoke(DeployXBundle.message("toolwindow.log.aborted"))
             return SyncResult(
                 success = false,
@@ -1048,8 +971,9 @@ class RsyncWrapper {
 
     /**
      * rsync 认证上下文：命令前缀、额外环境变量、密钥文件路径、执行后清理回调。
+     * （internal：供统一读循环 runRsyncProcess 的测试替身构造）
      */
-    private data class AuthContext(
+    internal data class AuthContext(
         val commandPrefix: List<String>,
         val environment: Map<String, String>,
         val keyFile: String? = null,
