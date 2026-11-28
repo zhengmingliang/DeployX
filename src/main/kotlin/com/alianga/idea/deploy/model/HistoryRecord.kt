@@ -140,6 +140,10 @@ data class HistoryRecord(
         @SerializedName("success")
         SUCCESS("success"),
 
+        /** 1.1.3：部分成功 —— 传输/解压已生效但后续步骤失败（如后置命令失败），不视为完整成功 */
+        @SerializedName("partial_success")
+        PARTIAL_SUCCESS("partial_success"),
+
         @SerializedName("failed")
         FAILED("failed"),
 
@@ -203,6 +207,7 @@ data class HistoryRecord(
         get() {
             val statusIcon = when (status) {
                 OperationStatus.SUCCESS -> "✓"
+                OperationStatus.PARTIAL_SUCCESS -> "◐"
                 OperationStatus.FAILED -> "✗"
                 OperationStatus.CANCELLED -> "⊘"
             }

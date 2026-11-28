@@ -62,6 +62,7 @@ class HistoryDetailDialog(
 
         val statusText = when (record.status) {
             HistoryRecord.OperationStatus.SUCCESS -> DeployXBundle.message("report.status.success")
+            HistoryRecord.OperationStatus.PARTIAL_SUCCESS -> DeployXBundle.message("toolwindow.history.detail.statusPartial")
             HistoryRecord.OperationStatus.FAILED -> DeployXBundle.message("report.status.failed")
             HistoryRecord.OperationStatus.CANCELLED -> DeployXBundle.message("toolwindow.history.detail.statusCancelled")
         }

@@ -112,6 +112,11 @@ class DeployService {
             }
         }
 
+        // 1.1.3 2.2：核对「预期分组数 = 实际终态数」
+        if (results.size != groups.size) {
+            LOG.warn("uploadBatch terminal-state mismatch: expected ${groups.size} groups, got ${results.size} results")
+        }
+
         return results
     }
 
@@ -128,19 +133,53 @@ class DeployService {
         dryRun: Boolean,
         cancelToken: DeployCancelToken? = null
     ) {
-        cancelToken?.throwIfCancelled()
+        val startTime = System.currentTimeMillis()
+        val server = ServerManager.getInstance().getServer(key.serverId)
+        // 1.1.3 2.2：每组唯一终态出口 —— 结果入列、历史落库一次完成（预览不写历史），
+        // 保证每组恰好产生一条终态记录（取消/异常也不例外）
+        fun finalizeUploadGroup(
+            status: HistoryRecord.OperationStatus,
+            error: String?,
+            syncResult: SyncResult? = null,
+            steps: Map<String, String> = emptyMap()
+        ): SyncResult {
+            val duration = System.currentTimeMillis() - startTime
+            val effectiveSync = syncResult ?: SyncResult(false, duration = duration, error = error ?: "")
+            val success = status == HistoryRecord.OperationStatus.SUCCESS
+            val reportGroup = server?.let {
+                ReportBuilder.buildReportGroup(
+                    server = it,
+                    sourceBaseDir = key.sourceBaseDir,
+                    remoteBaseDir = key.remoteBaseDir,
+                    localPaths = groupItems.map { item -> item.localPath },
+                    relativePaths = groupItems.map { item ->
+                        if (item.isDirectory) item.relativePath.trimEnd('/') + "/" else item.relativePath.trim('/')
+                    }.filter { it.isNotBlank() },
+                    success = success,
+                    duration = duration,
+                    totalSize = effectiveSync.totalSize,
+                    output = effectiveSync.output,
+                    transferredFileList = effectiveSync.transferredFileList
+                )
+            }
+            val result = effectiveSync.copy(success = success, error = error ?: effectiveSync.error, reportGroup = reportGroup)
+            results.add(result)
+            if (!dryRun) {
+                saveUploadGroupHistory(key, groupItems, result, duration, status, steps)
+            }
+            return result
+        }
+
         val groupLog: (String) -> Unit = { line ->
             if (serverLogCallback != null) serverLogCallback.invoke(key.serverId, line) else logCallback?.invoke(line)
         }
-        val server = ServerManager.getInstance().getServer(key.serverId)
         if (server == null) {
-            val result = SyncResult(false, error = DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
-            results.add(result)
+            val result = finalizeUploadGroup(HistoryRecord.OperationStatus.FAILED,
+                DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
             groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
             return
         }
 
-        val startTime = System.currentTimeMillis()
         groupLog(DeployXBundle.message(if (dryRun) "deploy.log.previewGroupHeader" else "deploy.log.uploadGroupHeader"))
         groupLog(DeployXBundle.message("deploy.log.server", server.displayAddress))
         groupLog(DeployXBundle.message("deploy.log.pushDirection"))
@@ -157,13 +196,15 @@ class DeployService {
         // 1.1.1：记录各步骤真实结果
         val steps = linkedMapOf<String, String>()
         try {
+            cancelToken?.throwIfCancelled()
             if (sshConnection != null) {
                 groupLog(DeployXBundle.message("deploy.log.connectingServerForCommand", server.displayAddress))
                 val connectResult = sshConnection.connectWithDetails()
                 if (!connectResult.success) {
                     val errorDetail = if (connectResult.exceptionClass != null) " (${connectResult.exceptionClass})" else ""
-                    val result = SyncResult(false, error = DeployXBundle.message("deploy.error.cannotConnectForCommand", "${server.displayAddress}$errorDetail"))
-                    results.add(result)
+                    val result = finalizeUploadGroup(HistoryRecord.OperationStatus.FAILED,
+                        DeployXBundle.message("deploy.error.cannotConnectForCommand", "${server.displayAddress}$errorDetail"), steps = steps)
+                    sshConnection.disconnect()
                     groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                     if (connectResult.errorMessage != null) {
                         groupLog(DeployXBundle.message("deploy.log.detail", connectResult.errorMessage))
@@ -195,15 +236,8 @@ class DeployService {
                     // 1.1.3：FAIL 策略下前置命令失败即中止上传，不再继续写服务器
                     if (key.preCommandFailurePolicy == CommandFailurePolicy.FAIL) {
                         groupLog(DeployXBundle.message("deploy.log.preCommandAborted", preResult.exitCode, preResult.error))
-                        val result = SyncResult(
-                            false,
-                            duration = System.currentTimeMillis() - startTime,
-                            error = DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error)
-                        )
-                        results.add(result)
-                        if (!dryRun) {
-                            saveUploadGroupHistory(key, groupItems, result, result.duration, HistoryRecord.OperationStatus.FAILED, steps)
-                        }
+                        finalizeUploadGroup(HistoryRecord.OperationStatus.FAILED,
+                            DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error), steps = steps)
                         return
                     }
                     groupLog(DeployXBundle.message("deploy.log.preCommandFailedBatch", preResult.exitCode, preResult.error))
@@ -217,7 +251,7 @@ class DeployService {
                 if (item.isDirectory) item.relativePath.trimEnd('/') + "/" else item.relativePath.trim('/')
             }.filter { it.isNotBlank() }
 
-            val result = TransferService.getInstance().transferFilesFrom(
+            val transferResult = TransferService.getInstance().transferFilesFrom(
                 sourceBaseDir = key.sourceBaseDir,
                 remoteBaseDir = key.remoteBaseDir,
                 relativePaths = relativePaths,
@@ -227,23 +261,8 @@ class DeployService {
                 progressCallback = progressCallback,
                 cancelToken = cancelToken
             )
-
-            val resultWithReport = result.copy(
-                reportGroup = ReportBuilder.buildReportGroup(
-                    server = server,
-                    sourceBaseDir = key.sourceBaseDir,
-                    remoteBaseDir = key.remoteBaseDir,
-                    localPaths = groupItems.map { it.localPath },
-                    relativePaths = relativePaths,
-                    success = result.success,
-                    duration = result.duration,
-                    totalSize = result.totalSize,
-                    output = result.output,
-                    transferredFileList = result.transferredFileList
-                )
-            )
-            results.add(resultWithReport)
-            steps["upload"] = if (resultWithReport.success) "ok" else "fail"
+            // 1.1.3 2.2：传输结果先不入列，由终态出口统一入列，保持「每组恰好一条终态记录」
+            steps["upload"] = if (transferResult.success) "ok" else "fail"
 
             if (!isLocal && !dryRun && !key.postCommand.isNullOrBlank()) {
                 cancelToken?.throwIfCancelled()
@@ -263,30 +282,32 @@ class DeployService {
                 )
                 steps["post"] = if (postResult.success) "ok" else "fail"
                 if (!streamedPost && postResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
-                if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
-                    // 1.1.3：FAIL 策略下后置命令失败计入整体失败，结果与历史不得显示成功
+                if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL && transferResult.success) {
+                    // 1.1.3 2.2：文件已上传但后置命令失败 → 部分成功终态，结果与历史不得显示成功
                     groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
-                    val failedResult = resultWithReport.copy(
-                        success = false,
-                        error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
-                    )
-                    results.add(failedResult)
-                    saveUploadGroupHistory(key, groupItems, failedResult, System.currentTimeMillis() - startTime, HistoryRecord.OperationStatus.FAILED, steps)
+                    finalizeUploadGroup(HistoryRecord.OperationStatus.PARTIAL_SUCCESS,
+                        DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error),
+                        transferResult, steps)
                     return
                 }
                 if (!postResult.success) groupLog(DeployXBundle.message("deploy.log.postCommandFailedBatch", postResult.exitCode, postResult.error))
             }
 
-            // 仅在实际同步/推送（非 dry-run 预览）成功/失败后记录历史；预览不写历史
-            // 1.1.1：移到后置命令之后，步骤链能记录后置命令的真实结果
-            if (!dryRun) {
-                val duration = System.currentTimeMillis() - startTime
-                val status = if (resultWithReport.success) HistoryRecord.OperationStatus.SUCCESS else HistoryRecord.OperationStatus.FAILED
-                saveUploadGroupHistory(key, groupItems, resultWithReport, duration, status, steps)
-            }
+            finalizeUploadGroup(
+                if (transferResult.success) HistoryRecord.OperationStatus.SUCCESS else HistoryRecord.OperationStatus.FAILED,
+                transferResult.error,
+                transferResult,
+                steps
+            )
         } catch (e: DeployCancelledException) {
+            // 1.1.3 2.2：取消写 CANCELLED 终态（预览不写历史）
             groupLog(DeployXBundle.message("toolwindow.log.aborted"))
-            results.add(SyncResult(false, duration = System.currentTimeMillis() - startTime, error = DeployXBundle.message("transfer.cancelled")))
+            finalizeUploadGroup(HistoryRecord.OperationStatus.CANCELLED, DeployXBundle.message("transfer.cancelled"), steps = steps)
+        } catch (e: Exception) {
+            // 1.1.3 2.2：异常写 FAILED 终态，不再被 worker 静默吞掉
+            LOG.error("Upload group failed", e)
+            finalizeUploadGroup(HistoryRecord.OperationStatus.FAILED,
+                DeployXBundle.message("deploy.error.deployException", e.message ?: ""), steps = steps)
         } finally {
             sshConnection?.disconnect()
         }
@@ -336,6 +357,10 @@ class DeployService {
                 processDownloadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
             }
         }
+        // 1.1.3 2.2：核对「预期分组数 = 实际终态数」
+        if (results.size != groups.size) {
+            LOG.warn("downloadBatch terminal-state mismatch: expected ${groups.size} groups, got ${results.size} results")
+        }
         return results
     }
 
@@ -351,14 +376,50 @@ class DeployService {
     ) {
         cancelToken?.throwIfCancelled()
         val server = ServerManager.getInstance().getServer(key.serverId)
-        if (server == null) {
-            results.add(SyncResult(false, error = DeployXBundle.message("deploy.error.serverNotFound", key.serverId)))
-            return
+
+        val startTime = System.currentTimeMillis()
+        // 1.1.3 2.2：每组唯一终态出口 —— 结果入列、历史落库一次完成（预览不写历史）
+        fun finalizeDownloadGroup(
+            status: HistoryRecord.OperationStatus,
+            error: String?,
+            syncResult: SyncResult? = null,
+            steps: Map<String, String> = emptyMap()
+        ): SyncResult {
+            val duration = System.currentTimeMillis() - startTime
+            val effectiveSync = syncResult ?: SyncResult(false, duration = duration, error = error ?: "")
+            val success = status == HistoryRecord.OperationStatus.SUCCESS
+            val reportGroup = server?.let {
+                ReportBuilder.buildReportGroup(
+                    server = it,
+                    sourceBaseDir = key.localBaseDir,
+                    remoteBaseDir = key.remoteBaseDir,
+                    localPaths = groupItems.map { item -> item.localPath },
+                    relativePaths = groupItems.map { item -> item.relativePath },
+                    success = success,
+                    duration = duration,
+                    totalSize = effectiveSync.totalSize,
+                    output = effectiveSync.output,
+                    transferredFileList = effectiveSync.transferredFileList
+                )
+            }
+            val result = effectiveSync.copy(success = success, error = error ?: effectiveSync.error, reportGroup = reportGroup)
+            results.add(result)
+            if (!dryRun) {
+                saveDownloadGroupHistory(key, groupItems, result, duration, status, steps)
+            }
+            return result
         }
 
         fun groupLog(line: String) {
             serverLogCallback?.invoke(key.serverId, line)
             logCallback?.invoke(line)
+        }
+
+        if (server == null) {
+            val result = finalizeDownloadGroup(HistoryRecord.OperationStatus.FAILED,
+                DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
+            groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
+            return
         }
 
         groupLog(DeployXBundle.message("deploy.log.downloadGroupHeader"))
@@ -375,7 +436,7 @@ class DeployService {
             dryRun = dryRun
         )
 
-        val startTime = System.currentTimeMillis()
+        val steps = linkedMapOf<String, String>()
         try {
             cancelToken?.throwIfCancelled()
             val syncResult = transferService.downloadFilesFrom(
@@ -388,22 +449,27 @@ class DeployService {
                 progressCallback = progressCallback,
                 cancelToken = cancelToken
             )
-            results.add(syncResult)
+            steps["download"] = if (syncResult.success) "ok" else "fail"
+            finalizeDownloadGroup(
+                if (syncResult.success) HistoryRecord.OperationStatus.SUCCESS else HistoryRecord.OperationStatus.FAILED,
+                syncResult.error,
+                syncResult,
+                steps
+            )
 
-            // 仅在实际拉取（非 dry-run 预览）成功/失败后记录历史；预览不写历史
-            if (!dryRun) {
-                val duration = System.currentTimeMillis() - startTime
-                val status = if (syncResult.success) HistoryRecord.OperationStatus.SUCCESS else HistoryRecord.OperationStatus.FAILED
-                saveDownloadGroupHistory(key, groupItems, syncResult, duration, status,
-                    linkedMapOf("upload" to if (syncResult.success) "ok" else "fail"))
-                // 拉取成功后刷新本地 VFS，让项目树/编辑器立即看到新文件（此前拉取后不刷新）
-                if (syncResult.success) {
-                    refreshLocalVfs(key.localBaseDir, relativePaths)
-                }
+            // 拉取成功后刷新本地 VFS，让项目树/编辑器立即看到新文件（此前拉取后不刷新）
+            if (syncResult.success) {
+                refreshLocalVfs(key.localBaseDir, relativePaths)
             }
         } catch (e: DeployCancelledException) {
+            // 1.1.3 2.2：取消写 CANCELLED 终态历史（预览不写历史）
             groupLog(DeployXBundle.message("toolwindow.log.aborted"))
-            results.add(SyncResult(false, duration = System.currentTimeMillis() - startTime, error = DeployXBundle.message("transfer.cancelled")))
+            finalizeDownloadGroup(HistoryRecord.OperationStatus.CANCELLED, DeployXBundle.message("transfer.cancelled"), steps = steps)
+        } catch (e: Exception) {
+            // 1.1.3 2.2：异常写 FAILED 终态历史
+            LOG.error("Download group failed", e)
+            finalizeDownloadGroup(HistoryRecord.OperationStatus.FAILED,
+                DeployXBundle.message("deploy.error.deployException", e.message ?: ""), steps = steps)
         }
     }
 
@@ -436,21 +502,69 @@ class DeployService {
         }
 
         val results = mutableListOf<DeployResult>()
+        // 1.1.3（docs/1.1.3-预计增强.md 2.2）：每组唯一终态出口 —— 结果入列、历史落库一次完成，
+        // 保证每组恰好产生一条终态历史（失败/取消/异常也不例外）
+        fun finalizeGroup(
+            key: DeployGroupKey,
+            items: List<DeployItem>,
+            taskId: String,
+            startTime: Long,
+            server: com.alianga.idea.deploy.model.ServerConfig?,
+            status: HistoryRecord.OperationStatus,
+            error: String?,
+            backupPath: String? = null,
+            steps: Map<String, String> = emptyMap(),
+            syncResult: SyncResult? = null
+        ): DeployResult {
+            val duration = System.currentTimeMillis() - startTime
+            val effectiveSync = syncResult ?: SyncResult(false, duration = duration, error = error ?: "")
+            val success = status == HistoryRecord.OperationStatus.SUCCESS
+            val reportGroup = server?.let {
+                ReportBuilder.buildReportGroup(
+                    server = it,
+                    sourceBaseDir = key.sourceBaseDir,
+                    remoteBaseDir = key.remoteBaseDir,
+                    localPaths = items.map { item -> item.localPath },
+                    relativePaths = items.map { item -> item.relativePath },
+                    success = success,
+                    duration = duration,
+                    totalSize = effectiveSync.totalSize,
+                    output = effectiveSync.output,
+                    transferredFileList = effectiveSync.transferredFileList,
+                    backupPath = backupPath
+                )
+            }
+            val result = DeployResult(
+                success = success,
+                taskId = taskId,
+                backupPath = backupPath,
+                transferredFiles = effectiveSync.transferredFiles,
+                totalSize = effectiveSync.totalSize,
+                duration = duration,
+                error = error,
+                reportGroup = reportGroup
+            )
+            results.add(result)
+            saveGroupHistory(key, items, effectiveSync, duration, status, backupPath, steps, reportGroup)
+            return result
+        }
         groups.forEach { (key, groupItems) ->
-            // 每个分组开始前检查取消状态
+            val startTime = System.currentTimeMillis()
+            val taskId = UUID.randomUUID().toString().substring(0, 8)
+            val server = ServerManager.getInstance().getServer(key.serverId)
+            // 每个分组开始前检查取消状态（1.1.3：取消同样写 CANCELLED 终态历史）
             if (cancelToken?.isCancelled() == true) {
                 groupLog(serverLogCallback, logCallback, key.serverId, DeployXBundle.message("toolwindow.log.aborted"))
+                finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.CANCELLED,
+                    DeployXBundle.message("deploy.error.cancelled"))
                 return@forEach
             }
             val groupLog: (String) -> Unit = { line ->
                 if (serverLogCallback != null) serverLogCallback.invoke(key.serverId, line) else logCallback?.invoke(line)
             }
-            val startTime = System.currentTimeMillis()
-            val taskId = UUID.randomUUID().toString().substring(0, 8)
-            val server = ServerManager.getInstance().getServer(key.serverId)
             if (server == null) {
-                val result = DeployResult(false, taskId = taskId, error = DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
-                results.add(result)
+                val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
+                    DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
                 groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                 return@forEach
             }
@@ -487,13 +601,9 @@ class DeployService {
                 val connectResult = conn.connectWithDetails()
                 if (!connectResult.success) {
                     val errorDetail = if (connectResult.exceptionClass != null) " (${connectResult.exceptionClass})" else ""
-                    val result = DeployResult(
-                        false,
-                        taskId = taskId,
-                        error = DeployXBundle.message("deploy.error.cannotConnectToServer", "${server.displayAddress}$errorDetail"),
-                        duration = System.currentTimeMillis() - startTime
-                    )
-                    results.add(result)
+                    val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
+                        DeployXBundle.message("deploy.error.cannotConnectToServer", "${server.displayAddress}$errorDetail"))
+                    conn.disconnect()
                     groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                     if (connectResult.errorMessage != null) {
                         groupLog(DeployXBundle.message("deploy.log.detail", connectResult.errorMessage))
@@ -506,6 +616,9 @@ class DeployService {
 
             // 1.1.1：记录各步骤真实结果
             val steps = linkedMapOf<String, String>()
+            // 1.1.3 2.2：提前持有传输结果，取消/异常终态也能把已完成的传输信息写入历史
+            var syncResult: SyncResult? = null
+            var backupPath: String? = null
             try {
                 // 步骤 1: 上传前命令（在备份和上传之前执行）
                 if (!isLocal && !key.preCommand.isNullOrBlank()) {
@@ -530,15 +643,8 @@ class DeployService {
                         // 1.1.3：FAIL 策略下前置命令失败即终止部署，备份和上传均不得执行
                         if (key.preCommandFailurePolicy == CommandFailurePolicy.FAIL) {
                             groupLog(DeployXBundle.message("deploy.log.preCommandAborted", preResult.exitCode, preResult.error))
-                            val error = DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error)
-                            val result = DeployResult(
-                                false,
-                                taskId = taskId,
-                                error = error,
-                                duration = System.currentTimeMillis() - startTime
-                            )
-                            results.add(result)
-                            saveGroupHistory(key, groupItems, SyncResult(false, error = error), result.duration, HistoryRecord.OperationStatus.FAILED, steps = steps)
+                            finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
+                                DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error), steps = steps)
                             return@forEach
                         }
                         groupLog(DeployXBundle.message("deploy.log.preCommandExecuteFailed", preResult.exitCode, preResult.error))
@@ -548,7 +654,6 @@ class DeployService {
                 }
 
                 // 步骤 2: 备份（在上传之前执行，确保备份的是旧版本）-- LOCAL 服务器跳过
-                var backupPath: String? = null
                 val backupDir = key.backupDir
                 if (!isLocal && sshConnection != null && !backupDir.isNullOrBlank()) {
                     cancelToken?.throwIfCancelled()
@@ -561,13 +666,10 @@ class DeployService {
                     }
                     steps["backup"] = when { !backupResult.success -> "fail"; backupResult.path != null -> "ok"; else -> "skip" }
                     if (!backupResult.success) {
-                        val result = DeployResult(
-                            false,
-                            taskId = taskId,
-                            error = DeployXBundle.message("deploy.error.backupFailed", backupResult.error ?: ""),
-                            duration = System.currentTimeMillis() - startTime
-                        )
-                        results.add(result)
+                        // 1.1.3 2.2：备份失败同样写终态历史
+                        val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
+                            DeployXBundle.message("deploy.error.backupFailed", backupResult.error ?: ""),
+                            backupPath = backupResult.path, steps = steps)
                         groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                         return@forEach
                     }
@@ -582,7 +684,7 @@ class DeployService {
                 cancelToken?.throwIfCancelled()
                 val uploadStep = if (needsSshConnection) 2 else 1
                 groupLog(DeployXBundle.message("deploy.log.batchUpload", uploadStep, if (needsSshConnection) 4 else 2))
-                val syncResult = TransferService.getInstance().transferFilesFrom(
+                val uploadResult = TransferService.getInstance().transferFilesFrom(
                     sourceBaseDir = key.sourceBaseDir,
                     remoteBaseDir = key.remoteBaseDir,
                     relativePaths = relativePaths,
@@ -592,16 +694,13 @@ class DeployService {
                     progressCallback = progressCallback,
                     cancelToken = cancelToken
                 )
-                steps["upload"] = if (syncResult.success) "ok" else "fail"
-                if (!syncResult.success) {
-                    val result = DeployResult(
-                        false,
-                        taskId = taskId,
-                        backupPath = backupPath,
-                        error = DeployXBundle.message("deploy.error.uploadFailed", syncResult.error ?: ""),
-                        duration = System.currentTimeMillis() - startTime
-                    )
-                    results.add(result)
+                syncResult = uploadResult
+                steps["upload"] = if (uploadResult.success) "ok" else "fail"
+                if (!uploadResult.success) {
+                    // 1.1.3 2.2：上传失败也写终态历史
+                    val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
+                        DeployXBundle.message("deploy.error.uploadFailed", uploadResult.error ?: ""),
+                        backupPath = backupPath, steps = steps, syncResult = uploadResult)
                     groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                     return@forEach
                 }
@@ -611,28 +710,8 @@ class DeployService {
                 if (!needsSshConnection) {
                     val duration = System.currentTimeMillis() - startTime
                     groupLog(DeployXBundle.message("deploy.log.deployGroupComplete", duration))
-                    val reportGroup = ReportBuilder.buildReportGroup(
-                        server = server,
-                        sourceBaseDir = key.sourceBaseDir,
-                        remoteBaseDir = key.remoteBaseDir,
-                        localPaths = groupItems.map { it.localPath },
-                        relativePaths = groupItems.map { it.relativePath },
-                        success = true,
-                        duration = duration,
-                        totalSize = syncResult.totalSize,
-                        output = syncResult.output,
-                        transferredFileList = syncResult.transferredFileList
-                    )
-                    val result = DeployResult(
-                        success = true,
-                        taskId = taskId,
-                        transferredFiles = syncResult.transferredFiles,
-                        totalSize = syncResult.totalSize,
-                        duration = duration,
-                        reportGroup = reportGroup
-                    )
-                    results.add(result)
-                    saveGroupHistory(key, groupItems, syncResult, duration, HistoryRecord.OperationStatus.SUCCESS, steps = steps)
+                    finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.SUCCESS,
+                        error = null, steps = steps, syncResult = uploadResult)
                     return@forEach
                 }
 
@@ -659,16 +738,10 @@ class DeployService {
                             }
                             steps["unzip"] = if (allExtracted) "ok" else "fail"
                             if (!allExtracted) {
-                                val result = DeployResult(
-                                    false,
-                                    taskId = taskId,
-                                    backupPath = backupPath,
-                                    transferredFiles = syncResult.transferredFiles,
-                                    totalSize = syncResult.totalSize,
-                                    error = DeployXBundle.message("deploy.error.unzipFailed", firstError),
-                                    duration = System.currentTimeMillis() - startTime
-                                )
-                                results.add(result)
+                                // 1.1.3 2.2：上传已生效但解压失败 → 部分成功终态（不算完整成功）
+                                val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.PARTIAL_SUCCESS,
+                                    DeployXBundle.message("deploy.error.unzipFailed", firstError),
+                                    backupPath = backupPath, steps = steps, syncResult = uploadResult)
                                 groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                                 return@forEach
                             }
@@ -699,35 +772,11 @@ class DeployService {
                     steps["post"] = if (postResult.success) "ok" else "fail"
                     if (!streamedPost && postResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
                     if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
-                        // 1.1.3：FAIL 策略下后置命令失败计入整体失败，通知、结果、历史和报告均不得显示完整成功
+                        // 1.1.3 2.2：文件已生效但后置命令失败 → 部分成功终态，通知、结果、历史和报告均不得显示完整成功
                         groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
-                        val duration = System.currentTimeMillis() - startTime
-                        val error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
-                        val reportGroup = ReportBuilder.buildReportGroup(
-                            server = server,
-                            sourceBaseDir = key.sourceBaseDir,
-                            remoteBaseDir = key.remoteBaseDir,
-                            localPaths = groupItems.map { it.localPath },
-                            relativePaths = groupItems.map { it.relativePath },
-                            success = false,
-                            duration = duration,
-                            totalSize = syncResult.totalSize,
-                            output = syncResult.output,
-                            transferredFileList = syncResult.transferredFileList,
-                            backupPath = backupPath
-                        )
-                        val result = DeployResult(
-                            false,
-                            taskId = taskId,
-                            backupPath = backupPath,
-                            transferredFiles = syncResult.transferredFiles,
-                            totalSize = syncResult.totalSize,
-                            duration = duration,
-                            error = error,
-                            reportGroup = reportGroup
-                        )
-                        results.add(result)
-                        saveGroupHistory(key, groupItems, syncResult, duration, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
+                        finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.PARTIAL_SUCCESS,
+                            DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error),
+                            backupPath = backupPath, steps = steps, syncResult = uploadResult)
                         return@forEach
                     }
                     if (!postResult.success) groupLog(DeployXBundle.message("deploy.log.postCommandExecuteFailed", postResult.exitCode, postResult.error))
@@ -736,47 +785,28 @@ class DeployService {
 
                 val duration = System.currentTimeMillis() - startTime
                 groupLog(DeployXBundle.message("deploy.log.deployGroupComplete", duration))
-                val reportGroup = ReportBuilder.buildReportGroup(
-                    server = server,
-                    sourceBaseDir = key.sourceBaseDir,
-                    remoteBaseDir = key.remoteBaseDir,
-                    localPaths = groupItems.map { it.localPath },
-                    relativePaths = groupItems.map { it.relativePath },
-                    success = true,
-                    duration = duration,
-                    totalSize = syncResult.totalSize,
-                    output = syncResult.output,
-                    transferredFileList = syncResult.transferredFileList,
-                    backupPath = backupPath
-                )
-                val result = DeployResult(
-                    success = true,
-                    taskId = taskId,
-                    backupPath = backupPath,
-                    transferredFiles = syncResult.transferredFiles,
-                    totalSize = syncResult.totalSize,
-                    duration = duration,
-                    reportGroup = reportGroup
-                )
-                results.add(result)
-                saveGroupHistory(key, groupItems, syncResult, duration, HistoryRecord.OperationStatus.SUCCESS, backupPath, steps)
+                finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.SUCCESS,
+                    error = null, backupPath = backupPath, steps = steps, syncResult = uploadResult)
             } catch (e: DeployCancelledException) {
+                // 1.1.3 2.2：取消写 CANCELLED 终态历史（含已完成步骤与传输信息）
                 groupLog(DeployXBundle.message("toolwindow.log.aborted"))
-                val result = DeployResult(
-                    false,
-                    taskId = taskId,
-                    error = DeployXBundle.message("deploy.error.cancelled"),
-                    duration = System.currentTimeMillis() - startTime
-                )
-                results.add(result)
+                finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.CANCELLED,
+                    DeployXBundle.message("deploy.error.cancelled"), backupPath = backupPath, steps = steps, syncResult = syncResult)
             } catch (e: Exception) {
+                // 1.1.3 2.2：异常写 FAILED 终态历史
                 LOG.error("Batch deploy group failed", e)
-                val result = DeployResult(false, taskId = taskId, error = DeployXBundle.message("deploy.error.deployException", e.message ?: ""), duration = System.currentTimeMillis() - startTime)
-                results.add(result)
-                groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
+                val error = DeployXBundle.message("deploy.error.deployException", e.message ?: "")
+                finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
+                    error, backupPath = backupPath, steps = steps, syncResult = syncResult)
+                groupLog(DeployXBundle.message("deploy.log.errorLog", error))
             } finally {
                 sshConnection?.disconnect()
             }
+        }
+
+        // 1.1.3 2.2：核对「预期分组数 = 实际终态数」，任何分组都必须恰好产生一条终态记录
+        if (results.size != groups.size) {
+            LOG.warn("deployBatch terminal-state mismatch: expected ${groups.size} groups, got ${results.size} results")
         }
 
         return results
@@ -810,17 +840,25 @@ class DeployService {
         logCallback?.invoke(DeployXBundle.message("deploy.log.remotePath", request.serverId, request.remotePath))
 
         val server = ServerManager.getInstance().getServer(request.serverId)
-            ?: return DeployResult(
-                success = false,
-                taskId = taskId,
-                error = DeployXBundle.message("deploy.error.serverNotFound", request.serverId),
-                logs = listOf(DeployXBundle.message("deploy.log.serverNotFoundLog", request.serverId))
-            )
+            ?: run {
+                // 1.1.3 2.2：服务器不存在也写终态历史
+                val error = DeployXBundle.message("deploy.error.serverNotFound", request.serverId)
+                saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
+                return DeployResult(
+                    success = false,
+                    taskId = taskId,
+                    error = error,
+                    logs = listOf(DeployXBundle.message("deploy.log.serverNotFoundLog", request.serverId))
+                )
+            }
 
         val isLocal = server.isLocal
         // 1.1.1：单路径部署的源 / 目标语义，部署与重新执行同一规则（避免 lib/lib 嵌套）
         val syncContents = SingleDeployPaths.syncContents(request.localPath, File(request.localPath).isDirectory, request.remotePath)
         val steps = linkedMapOf<String, String>()  // 1.1.1：各步骤真实结果
+        // 1.1.3 2.2：提前持有传输结果与备份路径，取消/异常终态也能把已完成信息写入历史
+        var syncResult: SyncResult? = null
+        var backupPath: String? = null
         // LOCAL 服务器跳过所有 SSH 步骤；SSH 服务器按需建立连接
         val needsSshConnection = !isLocal && (
             !request.preCommand.isNullOrBlank() ||
@@ -845,14 +883,18 @@ class DeployService {
                 if (connectResult.errorMessage != null) {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.detail", connectResult.errorMessage))
                 }
+                // 1.1.3 2.2：连接失败也写终态历史
+                val error = DeployXBundle.message("deploy.error.cannotConnectToServer", "${server.displayAddress}$errorDetail")
+                saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED)
                 return DeployResult(
                     success = false,
                     taskId = taskId,
-                    error = DeployXBundle.message("deploy.error.cannotConnectToServer", "${server.displayAddress}$errorDetail"),
+                    error = error,
                     logs = listOfNotNull(
                         DeployXBundle.message("deploy.log.cannotConnectServerLog"),
                         connectResult.errorMessage?.let { DeployXBundle.message("deploy.log.detailLog", it) }
-                    )
+                    ),
+                    duration = System.currentTimeMillis() - startTime
                 )
             }
             logCallback?.invoke(DeployXBundle.message("deploy.log.sshConnected"))
@@ -902,7 +944,6 @@ class DeployService {
             }
 
             // 步骤 2: 备份（在上传之前执行，确保备份的是旧版本）-- LOCAL 服务器跳过
-            var backupPath: String? = null
             if (!isLocal && sshConnection != null && !request.backupDir.isNullOrBlank()) {
                 cancelToken?.throwIfCancelled()
                 val localFile = File(request.localPath)
@@ -920,6 +961,9 @@ class DeployService {
                     backupPath = backupResult.path
                 } else {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.backupFailedErrorLog", backupResult.error ?: ""))
+                    // 1.1.3 2.2：备份失败也写终态历史（此前直接返回，历史缺失）
+                    saveHistory(request, SyncResult(false, error = DeployXBundle.message("deploy.error.backupFailed", backupResult.error ?: "")),
+                        startTime, HistoryRecord.OperationStatus.FAILED, backupResult.path, steps)
                     return DeployResult(
                         success = false,
                         taskId = taskId,
@@ -938,7 +982,7 @@ class DeployService {
             val uploadStep = if (needsSshConnection) 2 else 1
             logCallback?.invoke(DeployXBundle.message("deploy.log.uploadFiles", uploadStep, if (needsSshConnection) 4 else 2))
             val syncOptions = SyncOptions(excludePatterns = request.excludePatterns, contentsOnly = syncContents)
-            val syncResult = TransferService.getInstance().transfer(
+            val transferResult = TransferService.getInstance().transfer(
                 request.localPath,
                 request.remotePath,
                 server,
@@ -947,17 +991,18 @@ class DeployService {
                 progressCallback,
                 cancelToken
             )
+            syncResult = transferResult
 
-            steps["upload"] = if (syncResult.success) "ok" else "fail"
-            if (!syncResult.success) {
-                logCallback?.invoke(DeployXBundle.message("deploy.log.uploadFailedErrorLog", syncResult.error ?: ""))
-                saveHistory(request, syncResult, startTime, HistoryRecord.OperationStatus.FAILED, null, steps)
+            steps["upload"] = if (transferResult.success) "ok" else "fail"
+            if (!transferResult.success) {
+                logCallback?.invoke(DeployXBundle.message("deploy.log.uploadFailedErrorLog", transferResult.error ?: ""))
+                saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.FAILED, null, steps)
                 return DeployResult(
                     success = false,
                     taskId = taskId,
                     backupPath = backupPath,
-                    error = DeployXBundle.message("deploy.error.uploadFailed", syncResult.error ?: ""),
-                    logs = listOf(DeployXBundle.message("deploy.error.uploadFailed", syncResult.error ?: "")),
+                    error = DeployXBundle.message("deploy.error.uploadFailed", transferResult.error ?: ""),
+                    logs = listOf(DeployXBundle.message("deploy.error.uploadFailed", transferResult.error ?: "")),
                     duration = System.currentTimeMillis() - startTime
                 )
             }
@@ -967,7 +1012,7 @@ class DeployService {
             if (!needsSshConnection) {
                 val duration = System.currentTimeMillis() - startTime
                 logCallback?.invoke(DeployXBundle.message("deploy.log.deployComplete", duration))
-                saveHistory(request, syncResult, startTime, HistoryRecord.OperationStatus.SUCCESS, null, steps)
+                saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.SUCCESS, null, steps)
                 val reportGroup = ReportBuilder.buildReportGroup(
                     server = server,
                     sourceBaseDir = request.localPath,
@@ -976,15 +1021,15 @@ class DeployService {
                     relativePaths = SingleDeployPaths.relativePaths(request.localPath, syncContents),
                     success = true,
                     duration = duration,
-                    totalSize = syncResult.totalSize,
-                    output = syncResult.output,
-                    transferredFileList = syncResult.transferredFileList
+                    totalSize = transferResult.totalSize,
+                    output = transferResult.output,
+                    transferredFileList = transferResult.transferredFileList
                 )
                 return DeployResult(
                     success = true,
                     taskId = taskId,
-                    transferredFiles = syncResult.transferredFiles,
-                    totalSize = syncResult.totalSize,
+                    transferredFiles = transferResult.transferredFiles,
+                    totalSize = transferResult.totalSize,
                     duration = duration,
                     reportGroup = reportGroup
                 )
@@ -1004,13 +1049,14 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.unzipSuccess", request.unzipDest))
                 } else {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.unzipFailedErrorLog", unzipResult.error ?: ""))
-                    saveHistory(request, syncResult, startTime, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
+                    // 1.1.3 2.2：上传已生效但解压失败 → 部分成功终态
+                    saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.PARTIAL_SUCCESS, backupPath, steps)
                     return DeployResult(
                         success = false,
                         taskId = taskId,
                         backupPath = backupPath,
-                        transferredFiles = syncResult.transferredFiles,
-                        totalSize = syncResult.totalSize,
+                        transferredFiles = transferResult.transferredFiles,
+                        totalSize = transferResult.totalSize,
                         error = DeployXBundle.message("deploy.error.unzipFailed", unzipResult.error ?: ""),
                         duration = System.currentTimeMillis() - startTime
                     )
@@ -1041,11 +1087,11 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
                 }
                 if (!postResult.success && request.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
-                    // 1.1.3：FAIL 策略下后置命令失败计入整体失败，通知、结果、历史和报告均不得显示完整成功
+                    // 1.1.3 2.2：文件已生效但后置命令失败 → 部分成功终态，通知、结果、历史和报告均不得显示完整成功
                     logCallback?.invoke(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
                     val duration = System.currentTimeMillis() - startTime
                     val error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
-                    saveHistory(request, syncResult, startTime, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
+                    saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.PARTIAL_SUCCESS, backupPath, steps)
                     val reportGroup = ReportBuilder.buildReportGroup(
                         server = server,
                         sourceBaseDir = request.localPath,
@@ -1054,17 +1100,17 @@ class DeployService {
                         relativePaths = SingleDeployPaths.relativePaths(request.localPath, syncContents),
                         success = false,
                         duration = duration,
-                        totalSize = syncResult.totalSize,
-                        output = syncResult.output,
-                        transferredFileList = syncResult.transferredFileList,
+                        totalSize = transferResult.totalSize,
+                        output = transferResult.output,
+                        transferredFileList = transferResult.transferredFileList,
                         backupPath = backupPath
                     )
                     return DeployResult(
                         success = false,
                         taskId = taskId,
                         backupPath = backupPath,
-                        transferredFiles = syncResult.transferredFiles,
-                        totalSize = syncResult.totalSize,
+                        transferredFiles = transferResult.transferredFiles,
+                        totalSize = transferResult.totalSize,
                         duration = duration,
                         error = error,
                         reportGroup = reportGroup
@@ -1079,7 +1125,7 @@ class DeployService {
 
             val duration = System.currentTimeMillis() - startTime
             logCallback?.invoke(DeployXBundle.message("deploy.log.deployComplete", duration))
-            saveHistory(request, syncResult, startTime, HistoryRecord.OperationStatus.SUCCESS, backupPath, steps)
+            saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.SUCCESS, backupPath, steps)
 
             val reportGroup = ReportBuilder.buildReportGroup(
                 server = server,
@@ -1089,9 +1135,9 @@ class DeployService {
                 relativePaths = SingleDeployPaths.relativePaths(request.localPath, syncContents),
                 success = true,
                 duration = duration,
-                totalSize = syncResult.totalSize,
-                output = syncResult.output,
-                transferredFileList = syncResult.transferredFileList,
+                totalSize = transferResult.totalSize,
+                output = transferResult.output,
+                transferredFileList = transferResult.transferredFileList,
                 backupPath = backupPath
             )
 
@@ -1099,25 +1145,33 @@ class DeployService {
                 success = true,
                 taskId = taskId,
                 backupPath = backupPath,
-                transferredFiles = syncResult.transferredFiles,
-                totalSize = syncResult.totalSize,
+                transferredFiles = transferResult.transferredFiles,
+                totalSize = transferResult.totalSize,
                 duration = duration,
                 reportGroup = reportGroup
             )
         } catch (e: DeployCancelledException) {
+            // 1.1.3 2.2：取消写 CANCELLED 终态历史（含已完成步骤与传输信息）
             logCallback?.invoke(DeployXBundle.message("toolwindow.log.aborted"))
+            saveHistory(request, syncResult ?: SyncResult(false, error = DeployXBundle.message("transfer.cancelled")),
+                startTime, HistoryRecord.OperationStatus.CANCELLED, backupPath, steps)
             return DeployResult(
                 success = false,
                 taskId = taskId,
+                backupPath = backupPath,
                 error = DeployXBundle.message("deploy.error.cancelled"),
                 duration = System.currentTimeMillis() - startTime
             )
         } catch (e: Exception) {
+            // 1.1.3 2.2：异常写 FAILED 终态历史
             LOG.error("Deploy failed", e)
+            saveHistory(request, syncResult ?: SyncResult(false, error = e.message ?: ""),
+                startTime, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
             logCallback?.invoke(DeployXBundle.message("deploy.log.deployExceptionErrorLog", e.message ?: ""))
             return DeployResult(
                 success = false,
                 taskId = taskId,
+                backupPath = backupPath,
                 error = DeployXBundle.message("deploy.error.deployException", e.message ?: ""),
                 duration = System.currentTimeMillis() - startTime
             )
@@ -1252,10 +1306,12 @@ class DeployService {
         duration: Long,
         status: HistoryRecord.OperationStatus,
         backupFilePath: String? = null,
-        steps: Map<String, String> = emptyMap()
+        steps: Map<String, String> = emptyMap(),
+        prebuiltReportGroup: com.alianga.idea.deploy.model.UpdateReportGroup? = null
     ) {
         val server = ServerManager.getInstance().getServer(key.serverId)
-        val reportGroup = if (server != null) {
+        // 1.1.3 2.2：终态出口已按真实状态构建报告（部分成功/失败不会显示完整成功），此处复用
+        val reportGroup = prebuiltReportGroup ?: if (server != null) {
             ReportBuilder.buildReportGroup(
                 server = server,
                 sourceBaseDir = key.sourceBaseDir,

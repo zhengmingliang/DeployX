@@ -84,6 +84,7 @@ data class RollbackRecord(
     val statusIcon: String
         get() = when (status) {
             HistoryRecord.OperationStatus.SUCCESS -> "✓"
+            HistoryRecord.OperationStatus.PARTIAL_SUCCESS -> "◐"
             HistoryRecord.OperationStatus.FAILED -> "✗"
             HistoryRecord.OperationStatus.CANCELLED -> "⊘"
         }

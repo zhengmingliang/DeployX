@@ -1392,6 +1392,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
     private fun typeLabel(r: HistoryRecord) = DeployXBundle.message("history.type." + r.type.value)
     private fun statusOf(r: HistoryRecord) = when (r.status) {
         HistoryRecord.OperationStatus.SUCCESS -> DeployXBundle.message("toolwindow.history.status.success") to DeployXColors.success
+        HistoryRecord.OperationStatus.PARTIAL_SUCCESS -> DeployXBundle.message("toolwindow.history.status.partial") to DeployXColors.warning
         HistoryRecord.OperationStatus.FAILED -> DeployXBundle.message("toolwindow.history.status.failed") to DeployXColors.error
         HistoryRecord.OperationStatus.CANCELLED -> DeployXBundle.message("toolwindow.history.status.cancelled") to DeployXColors.warning
     }
@@ -1416,6 +1417,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
 
     private fun statusColor(s: HistoryRecord.OperationStatus) = when (s) {
         HistoryRecord.OperationStatus.SUCCESS -> DeployXColors.success
+        HistoryRecord.OperationStatus.PARTIAL_SUCCESS -> DeployXColors.warning
         HistoryRecord.OperationStatus.FAILED -> DeployXColors.error
         HistoryRecord.OperationStatus.CANCELLED -> DeployXColors.warning
     }

@@ -35,7 +35,9 @@ object HistoryFilter {
     fun matches(r: HistoryRecord, kind: Kind): Boolean = when (kind) {
         Kind.ALL -> true
         Kind.SUCCESS -> r.status == HistoryRecord.OperationStatus.SUCCESS
-        Kind.FAILED -> r.status == HistoryRecord.OperationStatus.FAILED
+        // 1.1.3：部分成功（如后置命令失败）也算未完全成功，归入「失败」过滤便于排查
+        Kind.FAILED -> r.status == HistoryRecord.OperationStatus.FAILED ||
+                r.status == HistoryRecord.OperationStatus.PARTIAL_SUCCESS
         Kind.ROLLBACKABLE -> rollbackable(r)
     }
 
