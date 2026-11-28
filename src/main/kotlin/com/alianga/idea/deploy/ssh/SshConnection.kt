@@ -34,6 +34,10 @@ class SshConnection(private val serverConfig: ServerConfig) {
     /** 1.1.3 6.6：本连接的主机指纹校验仓库（绑定当前服务器配置），用于生成清晰的失败原因 */
     private val hostKeyRepository = DeployXHostKeyRepository(HostKeyTrustService.getInstance(), serverConfig)
 
+    /** 1.1.3 8.4：远端 shell 能力（null=未探测；true=有 bash；false=回退 sh） */
+    @Volatile
+    private var remoteHasBash: Boolean? = null
+
     /**
      * 建立 SSH 连接（带重试机制）
      */
@@ -71,7 +75,15 @@ class SshConnection(private val serverConfig: ServerConfig) {
                     }
                     ServerConfig.AuthType.KEY -> {
                         if (serverConfig.keyFile.isNotEmpty()) {
-                            jsch.addIdentity(serverConfig.keyFile)
+                            // 1.1.3 8.4：支持 passphrase 加密私钥（passphrase 与密码同用 PasswordSafe 存取）
+                            val passphrase = runCatching {
+                                com.alianga.idea.deploy.config.ConfigManager.getInstance().loadPassword("keyfile:${serverConfig.id}")
+                            }.getOrNull()
+                            if (passphrase != null) {
+                                jsch.addIdentity(serverConfig.keyFile, passphrase)
+                            } else {
+                                jsch.addIdentity(serverConfig.keyFile)
+                            }
                         }
                     }
                 }
@@ -103,6 +115,8 @@ class SshConnection(private val serverConfig: ServerConfig) {
                 session.connect()
                 this.session = session
                 LOG.info("SSH connected to ${serverConfig.displayAddress}")
+                // 1.1.3 8.4：连接成功后探测远端 shell 能力（一次）
+                detectRemoteBash()
                 return ConnectResult(true)
             } catch (e: Exception) {
                 lastException = e
@@ -169,9 +183,10 @@ class SshConnection(private val serverConfig: ServerConfig) {
         return try {
             val ch = session.openChannel("exec") as ChannelExec
             channel = ch
-            // 使用 login shell 执行命令，加载 .bashrc/.bash_profile 中的别名和快捷命令
+            // 1.1.3 8.4：优先 login bash（加载 .bashrc/.bash_profile 别名）；
+            // 无 bash 的远端（BusyBox/精简容器）回退受控 `sh -c`，避免全部命令失败
             val escapedCommand = command.replace("'", "'\\''")
-            ch.setCommand("bash -l -c '$escapedCommand'")
+            ch.setCommand(shellCommandFor(escapedCommand))
 
             val stdoutStream = ch.inputStream
             val stderrStream = ch.errStream
@@ -395,6 +410,39 @@ class SshConnection(private val serverConfig: ServerConfig) {
      * 检查是否已连接
      */
     fun isConnected(): Boolean = session?.isConnected == true
+
+    /** 1.1.3 8.4：按远端能力选择 shell 包装（纯函数，可测） */
+    internal fun shellCommandFor(escapedCommand: String): String = when (remoteHasBash) {
+        null -> "bash -l -c '$escapedCommand'"           // 未探测：默认按 bash 语义（历史行为）
+        true -> "bash -l -c '$escapedCommand'"
+        false -> "sh -c '$escapedCommand'"               // BusyBox/精简 sh：无 login/别名
+    }
+
+    /** 1.1.3 8.4：探测远端是否有 bash（仅一次；失败时保守返回 false 不阻断连接） */
+    private fun detectRemoteBash() {
+        if (remoteHasBash != null) return
+        val session = this.session ?: return
+        var channel: ChannelExec? = null
+        try {
+            val ch = session.openChannel("exec") as ChannelExec
+            channel = ch
+            ch.setCommand("command -v bash >/dev/null 2>&1 && echo yes || echo no")
+            val out = java.io.ByteArrayOutputStream()
+            ch.outputStream = out
+            ch.connect(3000)
+            val deadline = System.currentTimeMillis() + 3000
+            while (System.currentTimeMillis() < deadline && !ch.isClosed) {
+                Thread.sleep(30)
+            }
+            remoteHasBash = out.toString("UTF-8").trim() == "yes"
+            LOG.info("Remote shell capability for ${serverConfig.displayAddress}: bash=${remoteHasBash}")
+        } catch (e: Exception) {
+            LOG.warn("Failed to probe remote bash; defaulting to sh fallback", e)
+            remoteHasBash = false
+        } finally {
+            runCatching { channel?.disconnect() }
+        }
+    }
 
     data class CommandResult(
         val success: Boolean,

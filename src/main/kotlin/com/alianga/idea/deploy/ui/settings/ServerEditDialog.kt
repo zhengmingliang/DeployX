@@ -57,6 +57,9 @@ class ServerEditDialog(
     /** 1.1.3 6.6：主机指纹校验模式与固定指纹（信任链） */
     private val hostKeyModeCombo = JComboBox(ServerConfig.HostKeyCheckMode.entries.toTypedArray())
     private val hostFingerprintField = JBTextField()
+
+    /** 1.1.3 8.4：ProxyJump（仅 rsync/OpenSSH 路径支持） */
+    private val proxyJumpField = JBTextField()
     private val showPasswordCheck = JBCheckBox(DeployXBundle.message("dialog.server.checkbox.showPassword"))
     private val defaultEchoChar = passwordField.echoChar
     private val isDefaultCheck = JBCheckBox(DeployXBundle.message("dialog.server.checkbox.setAsDefault"))
@@ -123,6 +126,7 @@ class ServerEditDialog(
             .addLabeledComponent(authFieldLabel, authFieldPanel)
             .addLabeledComponent(DeployXBundle.message("dialog.server.label.hostKeyMode"), hostKeyModeCombo)
             .addLabeledComponent(DeployXBundle.message("dialog.server.label.hostFingerprint"), hostFingerprintField)
+            .addLabeledComponent(DeployXBundle.message("dialog.server.label.proxyJump"), proxyJumpField)
             .addComponent(testConnectionButton)
             .panel
 
@@ -185,6 +189,7 @@ class ServerEditDialog(
         keyFileField.text = server.keyFile
         hostKeyModeCombo.selectedItem = server.hostKeyCheckMode
         hostFingerprintField.text = server.hostFingerprint
+        proxyJumpField.text = server.proxyJump
         isDefaultCheck.isSelected = false // 复制时默认不设为默认
         groupField.text = server.group
         tagsField.text = server.tags.joinToString(", ")
@@ -329,6 +334,7 @@ class ServerEditDialog(
                 hostKeyCheckMode = hostKeyModeCombo.selectedItem as? ServerConfig.HostKeyCheckMode
                     ?: ServerConfig.HostKeyCheckMode.ACCEPT_NEW,
                 hostFingerprint = hostFingerprintField.text.trim(),
+                proxyJump = proxyJumpField.text.trim(),
                 type = ServerConfig.ServerType.SSH
             )
         }

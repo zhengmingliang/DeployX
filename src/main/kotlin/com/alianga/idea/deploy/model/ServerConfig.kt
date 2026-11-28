@@ -57,7 +57,13 @@ data class ServerConfig(
 
     /** 1.1.3 6.6：固定主机指纹（SHA-256，形如 SHA256:... 或裸 base64/hex）；留空则使用信任库 */
     @SerializedName("host_fingerprint")
-    val hostFingerprint: String = ""
+    val hostFingerprint: String = "",
+
+    /**
+     * 1.1.3 8.4：SSH 跳板（OpenSSH ProxyJump 语义，如 user@jump-host:2222）。
+     * 仅 rsync（系统 OpenSSH）路径支持；JSch 路径不支持（见 README 能力矩阵）。
+     */
+    @SerializedName("proxy_jump") val proxyJump: String = ""
 ) {
     /**
      * 服务器类型。

@@ -1003,6 +1003,10 @@ class RsyncWrapper {
         if (serverConfig.port != 22) {
             opts.append(" -p ${serverConfig.port}")
         }
+        // 1.1.3 8.4：ProxyJump（OpenSSH 语义；仅系统 rsync 路径支持）
+        if (serverConfig.proxyJump.isNotBlank()) {
+            opts.append(" -o ProxyJump=${serverConfig.proxyJump}")
+        }
 
         // 优先使用 AuthContext 中的 keyFile（可能是权限修复后的临时文件）
         val actualKeyFile = keyFile ?: serverConfig.keyFile
