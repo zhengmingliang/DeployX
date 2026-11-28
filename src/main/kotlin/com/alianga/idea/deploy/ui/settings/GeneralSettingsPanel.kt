@@ -4,6 +4,8 @@ import com.alianga.idea.deploy.DeployXBundle
 import com.alianga.idea.deploy.config.FileSyncSettings
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.util.ui.FormBuilder
 import java.awt.BorderLayout
 import javax.swing.JPanel
@@ -38,13 +40,50 @@ class GeneralSettingsPanel : com.alianga.idea.deploy.ui.ViewportWidthPanel(Borde
         settings.autoRollbackOnFailure
     ).apply { toolTipText = DeployXBundle.message("settings.autoRollback.tip") }
 
+    /** 1.1.3 7.4：一键导出脱敏诊断包 */
+    private val exportDiagnosticsButton = javax.swing.JButton(
+        DeployXBundle.message("settings.diagnostics.export")
+    ).apply { toolTipText = DeployXBundle.message("settings.diagnostics.export.tip") }
+
     /** 日志字体大小：8-36pt，步进 1 */
     private val logFontSizeSpinner = JSpinner(
         SpinnerNumberModel(settings.logFontSize, 8, 36, 1)
     )
 
     init {
+        exportDiagnosticsButton.addActionListener { exportDiagnostics() }
         setupUI()
+    }
+
+    /**
+     * 1.1.3 7.4：导出脱敏诊断包（用户选择保存路径，导出后提示文件清单）。
+     */
+    private fun exportDiagnostics() {
+        val chooser = javax.swing.JFileChooser()
+        chooser.dialogTitle = DeployXBundle.message("settings.diagnostics.export")
+        chooser.selectedFile = java.io.File("deployx-diagnostics.zip")
+        val choice = chooser.showSaveDialog(this)
+        if (choice != javax.swing.JFileChooser.APPROVE_OPTION) return
+        var target = chooser.selectedFile
+        if (!target.name.endsWith(".zip", true)) target = java.io.File(target.parentFile, target.name + ".zip")
+        try {
+            val manifest = com.alianga.idea.deploy.service.DiagnosticBundleService.getInstance().export(target)
+            com.intellij.notification.NotificationGroupManager.getInstance()
+                .getNotificationGroup("DeployX")
+                .createNotification(
+                    DeployXBundle.message("settings.diagnostics.exported", target.absolutePath, manifest.joinToString(", ")),
+                    com.intellij.notification.NotificationType.INFORMATION
+                )
+                .notify(null)
+        } catch (e: Exception) {
+            com.intellij.notification.NotificationGroupManager.getInstance()
+                .getNotificationGroup("DeployX")
+                .createNotification(
+                    DeployXBundle.message("settings.diagnostics.exportFailed", e.message ?: ""),
+                    com.intellij.notification.NotificationType.ERROR
+                )
+                .notify(null)
+        }
     }
 
     /** 切换语言后重建表单，使说明、复选框与标签文案跟随新语言 */
@@ -69,6 +108,9 @@ class GeneralSettingsPanel : com.alianga.idea.deploy.ui.ViewportWidthPanel(Borde
             .addVerticalGap(8)
             .addComponent(autoRollbackCheck)
             .addComponent(wrapText(DeployXBundle.message("settings.autoRollback.tip")))
+            .addVerticalGap(8)
+            .addComponent(exportDiagnosticsButton)
+            .addComponent(wrapText(DeployXBundle.message("settings.diagnostics.export.tip")))
             .addVerticalGap(8)
             .addLabeledComponent(DeployXBundle.message("settings.general.logFontSize"), logFontSizeSpinner)
             .addComponent(wrapText(DeployXBundle.message("settings.general.logFontSize.desc")))

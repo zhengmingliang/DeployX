@@ -21,7 +21,7 @@ object SecretRedactor {
      * 前缀允许下划线/连字符（DB_PASSWORD、auth-token 等），但不匹配 myPassword1 之类嵌在标识符中间的词。
      */
     private val KEY_VALUE: Pattern = Pattern.compile(
-        """(?i)(?<![A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth)(?-i)\b(\s*[=:]\s*|\s+)("[^"]*"|'[^']*'|[^\s"',;&|]+)"""
+        """(?i)(?<![A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth)(?-i)\b["']?(\s*[:=]\s*|\s+)["']?("[^"]*"|'[^']*'|[^\s"',;&|]+)"""
     )
 
     /** SSHPASS 环境变量赋值（export SSHPASS=xxx / SSHPASS=xxx） */

@@ -97,6 +97,18 @@ class SecretRedactorTest {
     }
 
     @Test
+    fun jsonQuotedKeysAreMasked() {
+        // 1.1.3 7.4：诊断包内的 JSON 键值对（"password":"..."）也必须脱敏
+        val input = """{"id":"s1","password":"SuperSecret9","pre_command":"curl -H 'token: abc123def' x"}"""
+        val out = SecretRedactor.redact(input)!!
+        assertFalse(out.contains("SuperSecret9"), out)
+        assertFalse(out.contains("abc123def"), out)
+        assertTrue(out.contains("***"))
+        // 正常 JSON 字段名（id/pre_command）保留
+        assertTrue(out.contains("\"id\":\"s1\""))
+    }
+
+    @Test
     fun nullAndEmptyPassThrough() {
         assertNull(SecretRedactor.redact(null))
         assertEquals("", SecretRedactor.redact(""))
