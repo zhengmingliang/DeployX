@@ -687,6 +687,9 @@ class DeployService {
                 finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED, error)
                 return@forEach
             }
+            // 1.1.3 4.1：预检阶段事件（批量预检已在分组前完成，此处发布其结果）
+            publishStage(taskId, key.serverId, DeploymentStep.PREFLIGHT,
+                if (preflightBlocked.containsKey(key)) TaskEvent.StageStatus.FAIL else TaskEvent.StageStatus.OK)
             // 1.1.3 4.2：同目标部署锁（跨面板/跨 Action 防并发写同一 serverId+target）
             if (!PreflightService.TargetLocks.tryAcquire(PreflightService.TargetLocks.keyOf(key.serverId, key.remoteBaseDir))) {
                 val error = DeployXBundle.message("deploy.error.targetBusy", key.serverId, key.remoteBaseDir)
@@ -753,6 +756,8 @@ class DeployService {
                     groupLog(DeployXBundle.message("deploy.log.preCommand", resolvedPreCommand))
                     val conn = sshConnection ?: return@forEach
                     var streamedPre = false
+                    publishStage(taskId, key.serverId, DeploymentStep.PRE_COMMAND, TaskEvent.StageStatus.RUNNING)
+                    val preStart = System.currentTimeMillis()
                     val preResult = conn.executeCommand(
                         command = resolvedPreCommand,
                         cancelToken = cancelToken,
@@ -764,6 +769,10 @@ class DeployService {
                         }
                     )
                     steps["pre"] = if (preResult.success) "ok" else "fail"
+                    publishStage(taskId, key.serverId, DeploymentStep.PRE_COMMAND,
+                        if (preResult.success) TaskEvent.StageStatus.OK else TaskEvent.StageStatus.FAIL,
+                        errorCode = if (preResult.success) null else TransferErrorKind.classify(errorText = preResult.error).name,
+                        durationMs = System.currentTimeMillis() - preStart)
                     if (!streamedPre && preResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.preOutput", preResult.output.trim()))
                     if (!preResult.success) {
                         // 1.1.3：FAIL 策略下前置命令失败即终止部署，备份和上传均不得执行
@@ -783,6 +792,8 @@ class DeployService {
                 val backupDir = key.backupDir
                 if (!isLocal && sshConnection != null && !backupDir.isNullOrBlank()) {
                     cancelToken?.throwIfCancelled()
+                    val backupStart = System.currentTimeMillis()
+                    publishStage(taskId, key.serverId, DeploymentStep.BACKUP, TaskEvent.StageStatus.RUNNING)
                     val backupResult = if (!key.backupSource.isNullOrBlank()) {
                         groupLog(DeployXBundle.message("deploy.log.backupConfigSource", if (needsSshConnection) 4 else 2, key.backupSource, backupDir))
                         BackupService.doBackup(sshConnection, key.backupSource, backupDir, groupLog, cancelToken, taskTag = taskId)
@@ -791,6 +802,14 @@ class DeployService {
                         BackupService.doBackupSelected(sshConnection, key.remoteBaseDir, groupItems.map { it.relativePath }, backupDir, groupLog, cancelToken, taskTag = taskId)
                     }
                     steps["backup"] = when { !backupResult.success -> "fail"; backupResult.path != null -> "ok"; else -> "skip" }
+                    publishStage(taskId, key.serverId, DeploymentStep.BACKUP,
+                        when {
+                            backupResult.success && backupResult.path != null -> TaskEvent.StageStatus.OK
+                            backupResult.success -> TaskEvent.StageStatus.SKIPPED
+                            else -> TaskEvent.StageStatus.FAIL
+                        },
+                        errorCode = if (backupResult.success) null else TransferErrorKind.classify(errorText = backupResult.error).name,
+                        durationMs = System.currentTimeMillis() - backupStart)
                     if (!backupResult.success) {
                         // 1.1.3 2.2：备份失败同样写终态历史
                         val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
@@ -800,16 +819,28 @@ class DeployService {
                         return@forEach
                     }
                     backupPath = backupResult.path
-                } else if (isLocal) {
-                    groupLog(DeployXBundle.message("deploy.log.skipBackup", if (needsSshConnection) 4 else 2))
                 } else {
-                    groupLog(DeployXBundle.message("deploy.log.skipBackup", if (needsSshConnection) 4 else 2))
+                    // 1.1.3 4.1：备份未启用 → SKIPPED 事件
+                    publishStage(taskId, key.serverId, DeploymentStep.BACKUP, TaskEvent.StageStatus.SKIPPED)
+                    if (isLocal) {
+                        groupLog(DeployXBundle.message("deploy.log.skipBackup", if (needsSshConnection) 4 else 2))
+                    } else {
+                        groupLog(DeployXBundle.message("deploy.log.skipBackup", if (needsSshConnection) 4 else 2))
+                    }
                 }
 
                 // 步骤 3: 上传文件（使用 rsync 命令；LOCAL 服务器走本地拷贝）
                 cancelToken?.throwIfCancelled()
                 val uploadStep = if (needsSshConnection) 2 else 1
                 groupLog(DeployXBundle.message("deploy.log.batchUpload", uploadStep, if (needsSshConnection) 4 else 2))
+                publishStage(taskId, key.serverId, DeploymentStep.UPLOAD, TaskEvent.StageStatus.RUNNING)
+                val uploadStart = System.currentTimeMillis()
+                val wrappedProgress = progressCallback?.let { cb ->
+                    { p: RsyncWrapper.SyncProgress ->
+                        publishStage(taskId, key.serverId, DeploymentStep.UPLOAD, TaskEvent.StageStatus.RUNNING, bytesDone = p.transferredBytes)
+                        cb(p)
+                    }
+                }
                 val uploadResult = TransferService.getInstance().transferFilesFrom(
                     sourceBaseDir = key.sourceBaseDir,
                     remoteBaseDir = key.remoteBaseDir,
@@ -817,11 +848,15 @@ class DeployService {
                     serverConfig = server,
                     options = SyncOptions(excludePatterns = key.excludePatterns),
                     logCallback = groupLog,
-                    progressCallback = progressCallback,
+                    progressCallback = wrappedProgress,
                     cancelToken = cancelToken
                 )
                 syncResult = uploadResult
                 steps["upload"] = if (uploadResult.success) "ok" else "fail"
+                publishStage(taskId, key.serverId, DeploymentStep.UPLOAD,
+                    if (uploadResult.success) TaskEvent.StageStatus.OK else TaskEvent.StageStatus.FAIL,
+                    errorCode = if (uploadResult.success) null else TransferErrorKind.classify(errorText = uploadResult.error).name,
+                    durationMs = System.currentTimeMillis() - uploadStart)
                 if (!uploadResult.success) {
                     // 1.1.3 2.2：上传失败也写终态历史
                     val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
@@ -846,9 +881,14 @@ class DeployService {
                     cancelToken?.throwIfCancelled()
                     val archiveItems = groupItems.filter { BackupService.archiveCommandFor(it.relativePath) != null }
                     when {
-                        archiveItems.isEmpty() -> groupLog(DeployXBundle.message("deploy.log.skipUnzipNoZip"))
+                        archiveItems.isEmpty() -> {
+                            publishStage(taskId, key.serverId, DeploymentStep.UNZIP, TaskEvent.StageStatus.SKIPPED)
+                            groupLog(DeployXBundle.message("deploy.log.skipUnzipNoZip"))
+                        }
                         else -> {
                             val conn = sshConnection ?: return@forEach
+                            val unzipStart = System.currentTimeMillis()
+                            publishStage(taskId, key.serverId, DeploymentStep.UNZIP, TaskEvent.StageStatus.RUNNING)
                             var allExtracted = true
                             var firstError = ""
                             for (item in archiveItems) {
@@ -863,6 +903,9 @@ class DeployService {
                                 }
                             }
                             steps["unzip"] = if (allExtracted) "ok" else "fail"
+                            publishStage(taskId, key.serverId, DeploymentStep.UNZIP,
+                                if (allExtracted) TaskEvent.StageStatus.OK else TaskEvent.StageStatus.FAIL,
+                                durationMs = System.currentTimeMillis() - unzipStart)
                             if (!allExtracted) {
                                 // 1.1.3 2.2：上传已生效但解压失败 → 部分成功终态（不算完整成功）
                                 // 1.1.3 3.3：自动补偿（可选配置）——立即用本次备份恢复
@@ -879,15 +922,21 @@ class DeployService {
                         }
                     }
                 } else {
+                    publishStage(taskId, key.serverId, DeploymentStep.UNZIP, TaskEvent.StageStatus.SKIPPED)
                     groupLog(DeployXBundle.message("deploy.log.skipUnzipNoDest"))
                 }
 
-                // 步骤 5: 上传后命令
+                // 步骤 5: 上传后命令（未配置 → SKIPPED 事件）
+                if (key.postCommand.isNullOrBlank()) {
+                    publishStage(taskId, key.serverId, DeploymentStep.POST_COMMAND, TaskEvent.StageStatus.SKIPPED)
+                }
                 if (!key.postCommand.isNullOrBlank()) {
                     cancelToken?.throwIfCancelled()
                     val resolvedPostCommand = ScriptRefResolver.resolve(key.postCommand, server, key.remoteBaseDir)
                     groupLog(DeployXBundle.message("deploy.log.postCommand", resolvedPostCommand))
                     val conn = sshConnection ?: return@forEach
+                    val postStart = System.currentTimeMillis()
+                    publishStage(taskId, key.serverId, DeploymentStep.POST_COMMAND, TaskEvent.StageStatus.RUNNING)
                     var streamedPost = false
                     val postResult = conn.executeCommand(
                         command = resolvedPostCommand,
@@ -900,6 +949,10 @@ class DeployService {
                         }
                     )
                     steps["post"] = if (postResult.success) "ok" else "fail"
+                    publishStage(taskId, key.serverId, DeploymentStep.POST_COMMAND,
+                        if (postResult.success) TaskEvent.StageStatus.OK else TaskEvent.StageStatus.FAIL,
+                        errorCode = if (postResult.success) null else TransferErrorKind.classify(errorText = postResult.error).name,
+                        durationMs = System.currentTimeMillis() - postStart)
                     if (!streamedPost && postResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
                     if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
                         // 1.1.3 2.2：文件已生效但后置命令失败 → 部分成功终态，通知、结果、历史和报告均不得显示完整成功
@@ -924,6 +977,8 @@ class DeployService {
             } catch (e: DeployCancelledException) {
                 // 1.1.3 2.2：取消写 CANCELLED 终态历史（含已完成步骤与传输信息）
                 groupLog(DeployXBundle.message("toolwindow.log.aborted"))
+                // 1.1.3 4.1：执行中的阶段置为 CANCELLED（不显示 100%）
+                markRunningStagesTerminal(taskId, TaskEvent.StageStatus.CANCELLED)
                 // 1.1.3 3.3：取消补偿——传输已开始（可能有部分文件落地）且启用了备份时恢复现场
                 val compensationNote = if (syncResult != null) {
                     tryCompensate(server, backupPath, key.remoteBaseDir, groupLog, steps)
@@ -934,6 +989,8 @@ class DeployService {
             } catch (e: Exception) {
                 // 1.1.3 2.2：异常写 FAILED 终态历史
                 LOG.error("Batch deploy group failed", e)
+                // 1.1.3 4.1：执行中的阶段置为 FAIL
+                markRunningStagesTerminal(taskId, TaskEvent.StageStatus.FAIL)
                 val error = DeployXBundle.message("deploy.error.deployException", e.message ?: "")
                 finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
                     error, backupPath = backupPath, steps = steps, syncResult = syncResult)
@@ -983,6 +1040,37 @@ class DeployService {
             }
         }
         return blocked
+    }
+
+    /** 1.1.3 4.1：把该任务所有仍处于 RUNNING 的阶段事件置为指定终态（失败/取消不显示 100%） */
+    private fun markRunningStagesTerminal(taskId: String, terminal: TaskEvent.StageStatus) {
+        runCatching {
+            TaskEventBus.snapshot()[taskId]?.forEach { (serverId, stages) ->
+                stages.forEach { (stage, event) ->
+                    if (event.status == TaskEvent.StageStatus.RUNNING) {
+                        publishStage(taskId, serverId, stage, terminal)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 1.1.3 4.1：发布阶段事件到任务事件总线（三级进度视图数据源）。
+     */
+    private fun publishStage(
+        taskId: String,
+        serverId: String,
+        stage: DeploymentStep,
+        status: TaskEvent.StageStatus,
+        bytesDone: Long = 0,
+        bytesTotal: Long = 0,
+        errorCode: String? = null,
+        durationMs: Long = 0
+    ) {
+        runCatching {
+            TaskEventBus.publish(TaskEvent(taskId, serverId, stage, status, bytesDone, bytesTotal, errorCode, durationMs))
+        }
     }
 
     /**

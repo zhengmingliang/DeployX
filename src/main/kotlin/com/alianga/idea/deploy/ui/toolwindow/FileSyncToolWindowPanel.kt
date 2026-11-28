@@ -91,6 +91,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
     override fun dispose() {
         // 1.1.3 4.2：窗口销毁时明确取消运行中任务，避免孤儿任务继续写服务器
         currentCancelToken?.cancel()
+        taskProgressPanel.detach()
         languageChangeUnsubscribe()
         serverListUnsubscribe()
         panelByProject.remove(project.hashCode().toString())
@@ -269,6 +270,11 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 if (!serverId.isNullOrBlank()) appendCapped(getOrCreateServerLogArea(serverId), line)
             }
         }
+    }
+
+    /** 1.1.3 4.1：三级进度视图（服务器 × 阶段） */
+    private val taskProgressPanel: com.alianga.idea.deploy.ui.TaskProgressPanel by lazy {
+        com.alianga.idea.deploy.ui.TaskProgressPanel()
     }
 
     /** 1.1.3 5.1：进度最新值队列 —— 高频进度回调只保留最新值，EDT 每 80ms 至多一次更新 */
@@ -625,7 +631,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         // ===== 日志面板 =====
         configureLogArea(logArea)
         // 1.0.8：每个 Tab 内部顶部加「复制此 Tab 日志」按钮，logArea 对应"全部" Tab（serverId=null）
-        logTabbedPane.addTab(DeployXBundle.message("toolwindow.tab.all"), AllIcons.Nodes.LogFolder, buildLogTabContent(logArea, null))
+        // 1.1.3 4.1：主「全部」日志页签顶部展示服务器×阶段的三级进度视图
+        logTabbedPane.addTab(DeployXBundle.message("toolwindow.tab.all"), AllIcons.Nodes.LogFolder, buildLogTabContent(logArea, null, taskProgressPanel))
         // 1.0.8：日志面板顶部加工具栏（终止按钮放在最右侧），始终可见
         // 窄宽时「终止」换到复制按钮下方，避免 EAST 把复制按钮挤出可视区
         val abortHolder = JPanel(FlowLayout(FlowLayout.LEADING, 0, 0)).apply {
@@ -958,7 +965,7 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
      * 1.0.8 修复：每个服务器分组 Tab 现在可独立复制自己的日志。
      * @param serverId 此 Tab 对应的服务器 ID（"全部" Tab 传 null）
      */
-    private fun buildLogTabContent(area: JBTextArea, serverId: String?): JPanel {
+    private fun buildLogTabContent(area: JBTextArea, serverId: String?, topExtra: javax.swing.JComponent? = null): JPanel {
         // 1.1.0 #26：「复制日志」改为纯图标按钮节省空间，作用范围（仅当前页签）写在 tooltip 里
         // 「全部」页签（serverId=null）上 tooltip 不说「此服务器」
         val copyButton = iconOnlyButton(DeployXBundle.message(copyTabTooltipKey(serverId))) {
@@ -969,7 +976,11 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             border = JBUI.Borders.empty(2, 4)
         }
         return JPanel(BorderLayout()).apply {
-            add(top, BorderLayout.NORTH)
+            if (topExtra != null) {
+                topExtra.isVisible = false
+                add(topExtra, BorderLayout.NORTH)
+            }
+            add(top, BorderLayout.PAGE_START)
             add(JBScrollPane(area), BorderLayout.CENTER)
         }
     }
@@ -1056,6 +1067,9 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             return
         }
         currentCancelToken = cancelToken
+        // 1.1.3 4.1：新任务开始 —— 重置并挂接三级进度视图
+        taskProgressPanel.reset()
+        taskProgressPanel.attach()
         updateRerunEnabled()  // 1.1.1：任务运行中禁用历史「重新执行」
         // 1.1.3 4.2：运行中禁用所有执行入口（预览/部署/拉取/推送）
         executionEntryButtons.forEach { it.isEnabled = false }
@@ -1102,6 +1116,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 SwingUtilities.invokeLater {
                     abortButton.isEnabled = false
                     currentCancelToken = null
+                    // 1.1.3 4.1：任务结束 —— 停止监听进度事件（保留最后状态展示）
+                    taskProgressPanel.detach()
                     // 1.1.3 4.2：释放防重入标志并恢复执行入口
                     taskActive.set(false)
                     executionEntryButtons.forEach { it.isEnabled = true }
