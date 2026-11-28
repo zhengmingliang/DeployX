@@ -1171,6 +1171,13 @@ class DeployService {
         runCatching {
             TaskEventBus.publish(TaskEvent(taskId, serverId, stage, status, bytesDone, bytesTotal, errorCode, durationMs))
         }
+        // 1.1.3 7.1：阶段事件同步写入运行 JSONL（异步落盘，可按 runId 检索）
+        runCatching {
+            RunEventLogger.fromStageEvent(
+                TaskEvent(taskId, serverId, stage, status, bytesDone, bytesTotal, errorCode, durationMs),
+                targetPath = ""
+            )
+        }
     }
 
     /**
