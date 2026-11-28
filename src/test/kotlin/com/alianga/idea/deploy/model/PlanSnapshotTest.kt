@@ -22,16 +22,17 @@ class PlanSnapshotTest {
 
     @Test
     fun manifestHashesFilesAndDirectories() {
-        File(dir, "base/sub").mkdirs()
-        File(dir, "base/a.txt").writeText("hello")
-        File(dir, "base/sub/b.txt").writeText("world")
+        val base = File(dir, "base")
+        File(base, "sub").mkdirs()
+        File(base, "a.txt").writeText("hello")
+        File(base, "sub/b.txt").writeText("world")
 
-        val manifest = PlanSnapshot.computeManifest(dir.absolutePath, listOf("a.txt", "sub"))
+        val manifest = PlanSnapshot.computeManifest(base.absolutePath, listOf("a.txt", "sub"))
         assertEquals(2, manifest.size)
         // 单文件哈希与预期一致
-        assertEquals(PlanSnapshot.sha256Hex(File(dir, "base/a.txt")), manifest["a.txt"])
+        assertEquals(PlanSnapshot.sha256Hex(File(base, "a.txt")), manifest["a.txt"])
         // 目录递归展开为相对路径
-        assertEquals(PlanSnapshot.sha256Hex(File(dir, "base/sub/b.txt")), manifest["sub/b.txt"])
+        assertEquals(PlanSnapshot.sha256Hex(File(base, "sub/b.txt")), manifest["sub/b.txt"])
         // 已知向量
         assertEquals(
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
