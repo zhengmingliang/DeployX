@@ -636,22 +636,16 @@ class RsyncWrapper {
         cmd.addAll(commandPrefix)
         cmd.add(rsyncPath)
 
-        // 从设置读取 rsync 选项（用户可自定义）
-        val userOptions = settings.rsyncOptions.trim()
-        if (userOptions.isNotEmpty()) {
-            // 解析用户自定义选项
-            cmd.addAll(userOptions.split("\\s+".toRegex()).filter { it.isNotEmpty() })
-        } else {
-            // 默认选项：用 -az（不含 -v）+ --out-format 精确输出文件名行，
-            // 替代 -v 的启发式文件名识别，避免 stderr 诊断行被误判为传输文件。
-            // --progress/--stats 保留，分别用于进度解析与大小统计。
-            cmd.add("-az")
-            if (settings.showProgress) {
-                cmd.add("--progress")
-            }
-            cmd.add("--stats")
-            cmd.add("--out-format=$OUT_FORMAT")
-        }
+        // 1.1.3 2.5：统一参数构造 —— 类型化生成 -a/-z(compress)/--progress/--stats，
+        // --out-format 始终独立添加（机器解析文件行所需），自定义参数支持引号词法解析
+        cmd.addAll(
+            RsyncArgumentsBuilder.buildTransferOptions(
+                userOptions = settings.rsyncOptions.trim(),
+                compress = settings.compress,
+                showProgress = settings.showProgress,
+                outFormat = OUT_FORMAT
+            )
+        )
 
         // SSH 配置
         val sshOpts = buildSshOptions(serverConfig, keyFile)
@@ -716,16 +710,15 @@ class RsyncWrapper {
         cmd.addAll(commandPrefix)
         cmd.add(rsyncPath)
 
-        val userOptions = settings.rsyncOptions.trim()
-        if (userOptions.isNotEmpty()) {
-            cmd.addAll(userOptions.split("\\s+".toRegex()).filter { it.isNotEmpty() })
-        } else {
-            // 默认选项：用 -az（不含 -v）+ --out-format 精确输出文件名行
-            cmd.add("-az")
-            if (settings.showProgress) cmd.add("--progress")
-            cmd.add("--stats")
-            cmd.add("--out-format=$OUT_FORMAT")
-        }
+        // 1.1.3 2.5：统一参数构造（与普通同步同一来源）
+        cmd.addAll(
+            RsyncArgumentsBuilder.buildTransferOptions(
+                userOptions = settings.rsyncOptions.trim(),
+                compress = settings.compress,
+                showProgress = settings.showProgress,
+                outFormat = OUT_FORMAT
+            )
+        )
 
         // files-from 模式必须显式启用递归：-a 在该模式下不会展开出 -r，
         // 缺少 -r 时选中目录只会创建目录结构，不会传输目录内的文件。
