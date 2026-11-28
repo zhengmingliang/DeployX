@@ -120,7 +120,7 @@ class ConfigAtomicWriteTest {
         val parsed: List<MappingConfig> = gson.fromJson(itemsJson, type)
         val name = parsed[0].name
         assertTrue(name.startsWith("c"), "最终内容应是任一成功写入的版本: $name")
-        assertTrue(content.trimEnd().endsWith("]"), "JSON 完整闭合")
+        assertTrue(content.trimEnd().endsWith("}"), "JSON 完整闭合（v1 包装以 } 结束）")
         assertFalse(File(configDir, "mappings.json.tmp").exists())
     }
 
