@@ -259,6 +259,26 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
         listOf(previewButton, startDeployButton, pullButton, quickPushButton)
     }
 
+    /** 1.1.3 5.1：日志合并队列 —— 高频输出（rsync 每行）合并为一次 EDT 追加，日志按块落 */
+    private val logQueue: com.alianga.idea.deploy.ui.UiBatchQueue<Pair<String?, String>> by lazy {
+        com.alianga.idea.deploy.ui.UiBatchQueue(flushIntervalMs = 80) { batch ->
+            val time = LocalTime.now().format(timeFormatter)
+            batch.forEach { (serverId, message) ->
+                val line = "[$time] $message\n"
+                appendCapped(logArea, line)
+                if (!serverId.isNullOrBlank()) appendCapped(getOrCreateServerLogArea(serverId), line)
+            }
+        }
+    }
+
+    /** 1.1.3 5.1：进度最新值队列 —— 高频进度回调只保留最新值，EDT 每 80ms 至多一次更新 */
+    private val progressQueue: com.alianga.idea.deploy.ui.LatestValueQueue<com.alianga.idea.deploy.ssh.RsyncWrapper.SyncProgress> by lazy {
+        com.alianga.idea.deploy.ui.LatestValueQueue(flushIntervalMs = 80) { progress ->
+            progressBar.value = progress.percentage.coerceIn(0, 100)
+            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
+        }
+    }
+
     // 工具栏（保留引用以便语言切换后刷新 Action 显示文本）
     private var toolbar: com.intellij.openapi.actionSystem.ActionToolbar? = null
     private var logToolbar: com.intellij.openapi.actionSystem.ActionToolbar? = null
@@ -1733,12 +1753,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 deployService.redeploy(
                     record,
                     logCallback = { line -> appendLog(record.serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -1937,12 +1953,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 deployService.uploadBatch(
                     items,
                     serverLogCallback = { serverId, line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage.coerceIn(0, 100)
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -1981,12 +1993,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 deployService.deployBatch(
                     items,
                     serverLogCallback = { serverId, line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage.coerceIn(0, 100)
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2023,12 +2031,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                     items,
                     dryRun = true,
                     serverLogCallback = { serverId, line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage.coerceIn(0, 100)
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2074,12 +2078,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 deployService.downloadBatch(
                     items,
                     serverLogCallback = { serverId, line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage.coerceIn(0, 100)
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2118,12 +2118,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                     items,
                     dryRun = true,
                     serverLogCallback = { serverId, line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage.coerceIn(0, 100)
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2158,12 +2154,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 deployService.deploy(
                     request,
                     logCallback = { line -> appendLog(request.serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2198,12 +2190,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                     localPath,
                     serverId,
                     logCallback = { line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2377,15 +2365,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
     }
 
     fun appendLog(serverId: String?, message: String) {
-        val time = LocalTime.now().format(timeFormatter)
-        val line = "[$time] $message\n"
-        val block = {
-            appendCapped(logArea, line)
-            if (!serverId.isNullOrBlank()) {
-                appendCapped(getOrCreateServerLogArea(serverId), line)
-            }
-        }
-        if (SwingUtilities.isEventDispatchThread()) block() else SwingUtilities.invokeLater(block)
+        // 1.1.3 5.1：入队合并（后台线程零 EDT 任务），80ms 批量刷新
+        logQueue.post(serverId to message)
     }
 
     /**
@@ -2560,12 +2541,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                 deployService.deploy(
                     request,
                     logCallback = { line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
@@ -2607,12 +2584,8 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
                     serverId,
                     preferredMappingId = mappingChoice.mappingId,
                     logCallback = { line -> appendLog(serverId, line) },
-                    progressCallback = { progress ->
-                        SwingUtilities.invokeLater {
-                            progressBar.value = progress.percentage
-                            progressLabel.text = "${progress.currentFile} ${progress.percentage}% ${progress.speed}"
-                        }
-                    },
+                    // 1.1.3 5.1：进度走最新值队列，高频回调合并为一次 EDT 更新
+                    progressCallback = { progress -> progressQueue.post(progress) },
                     cancelToken = cancelToken
                 )
             }
