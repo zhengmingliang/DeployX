@@ -1076,7 +1076,10 @@ class DeployService {
         val localFile = File(request.localPath)
         val rels = SingleDeployPaths.relativePaths(request.localPath, syncContents)
         log(DeployXBundle.message("deploy.preview.step.upload", rels.size))
-        val manifest = com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(request.localPath, rels)
+        val manifestBase = if (syncContents) request.localPath else localFile.parent ?: request.localPath
+        val manifest = com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(
+            manifestBase, if (syncContents) listOf(".") else rels
+        )
         manifest.entries.take(20).forEach { (rel, _) ->
             log(DeployXBundle.message("deploy.preview.fileLine", rel))
         }
@@ -1944,7 +1947,11 @@ class DeployService {
             unzipDest = request.unzipDest ?: "", preCommand = request.preCommand ?: "", postCommand = request.postCommand ?: "",
             excludePatterns = request.excludePatterns,
             relativePaths = SingleDeployPaths.relativePaths(request.localPath, syncContents),
-            withManifest = true
+            withManifest = true,
+            // 1.1.3 3.2 修正：!contents 时源是「父目录下的自身名字」，清单根须为父目录；
+            // contents 时清单根为源目录本身，用 "." 扫描
+            manifestBase = if (syncContents) request.localPath else File(request.localPath).parent ?: request.localPath,
+            manifestRels = if (syncContents) listOf(".") else SingleDeployPaths.relativePaths(request.localPath, syncContents)
         )
         val reportGroup = if (server != null) {
             ReportBuilder.buildReportGroup(
@@ -2017,7 +2024,11 @@ class DeployService {
         postCommand: String,
         excludePatterns: List<String>,
         relativePaths: List<String>,
-        withManifest: Boolean
+        withManifest: Boolean,
+        /** 清单扫描根（默认 sourcePath；单路径部署 !contents 时源在父目录下，需显式指定父目录） */
+        manifestBase: String? = null,
+        /** 清单相对路径（默认 relativePaths；contents 模式用 "." 扫描整个目录） */
+        manifestRels: List<String>? = null
     ): com.alianga.idea.deploy.model.PlanSnapshot = com.alianga.idea.deploy.model.PlanSnapshot(
         releaseId = releaseId,
         createdAt = System.currentTimeMillis(),
@@ -2035,7 +2046,11 @@ class DeployService {
         postCommand = postCommand,
         excludePatterns = excludePatterns,
         relativePaths = relativePaths,
-        fileManifest = if (withManifest) com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(sourcePath, relativePaths) else emptyMap()
+        fileManifest = if (withManifest) {
+            com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(
+                manifestBase ?: sourcePath, manifestRels ?: relativePaths
+            )
+        } else emptyMap()
     )
 
     /** 1.1.1：映射 id → 名称（写入历史，映射之后被改名 / 删除也能看到当时的名称） */

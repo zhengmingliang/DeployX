@@ -47,18 +47,16 @@ class DeployPlanPreviewTest {
     fun previewPlanContainsAllSectionsForLocalRequest() {
         val base = File(dir, "dist").apply { mkdirs() }
         File(base, "app.jar").writeText("payload")
-        val lines = mutableListOf<String>()
-        val service = DeployService()
-        // 通过反射调用 previewDeployPlan 的纯渲染部分（ServerManager 不可用时直接构造场景）
-        // —— previewDeployPlan 依赖 ServerManager（IDE 服务），此处改为验证其组成部分：
+        // previewDeployPlan 依赖 IDE 服务（ServerManager/TransferService），单元测试直接验证其组成部分：
         // 1) 步骤链推导（上一测试）  2) 清单计算（PlanSnapshot）  3) 备份源推导（SingleDeployPaths）
+        // !contents 单路径语义：源是「父目录下的自身名字」，清单根须为父目录
         val rels = com.alianga.idea.deploy.service.SingleDeployPaths.relativePaths(base.absolutePath, contents = false)
-        val manifest = com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(base.absolutePath, rels)
+        assertEquals(listOf("dist"), rels)
+        val manifest = com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(dir.absolutePath, rels)
         assertEquals(1, manifest.size)
-        assertTrue(manifest.containsKey("app.jar"))
+        assertTrue(manifest.containsKey("dist/app.jar"), manifest.toString())
         val backupSource = com.alianga.idea.deploy.service.SingleDeployPaths.defaultBackupSource(base.absolutePath, "/srv/app", contents = false)
         assertTrue(backupSource.isNotEmpty())
-        lines.clear()
     }
 
     @Test
