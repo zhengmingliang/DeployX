@@ -223,8 +223,14 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
     private val deployDefaultAction = object : AbstractAction(
         DeployXBundle.message("toolwindow.button.startDeploy"), AllIcons.Actions.Execute
     ) { override fun actionPerformed(e: ActionEvent) = startDeploy() }
-    private val startDeployButton = JBOptionButton(deployDefaultAction, emptyArray()).apply {
+    /** 1.1.3 3.2：完整部署预演（零写操作）下拉动作 */
+    private val previewDeployOption = object : AbstractAction(
+        DeployXBundle.message("toolwindow.button.previewDeploy.option"), AllIcons.Actions.Preview
+    ) { override fun actionPerformed(e: ActionEvent) = previewDeployPlan() }
+    private val startDeployButton = JBOptionButton(deployDefaultAction, arrayOf(previewDeployOption)).apply {
         toolTipText = DeployXBundle.message("toolwindow.button.startDeploy.tooltip")
+        optionTooltipText = DeployXBundle.message("toolwindow.button.previewDeploy.optionTooltip")
+        addSeparator = true
     }
     // 拉取（次要动作，保留普通 JButton 样式）
     private val pullButton = UiButtonFactory.createActionButton(DeployXBundle.message("toolwindow.button.pull"), AllIcons.Actions.Download) { pullFromServer() }.apply {
@@ -2515,6 +2521,33 @@ class FileSyncToolWindowPanel(private val project: Project) : SimpleToolWindowPa
             relativePath = relativePath
         )
         executePullBatch(listOf(item))
+    }
+
+    /**
+     * 1.1.3 3.2：完整部署预演 —— 用当前表单的部署配置输出计划（零写操作）。
+     */
+    private fun previewDeployPlan() {
+        val localPath = localPathField.text.trim()
+        val remotePath = remotePathField.text.trim()
+        val serverId = getSelectedServerId()
+        if (localPath.isEmpty() || remotePath.isEmpty() || serverId == null) {
+            Messages.showWarningDialog(DeployXBundle.message("toolwindow.validation.fillDeployInfo"), "Deploy")
+            return
+        }
+        appendLog(DeployXBundle.message("toolwindow.log.startDeployPreview"))
+        switchToLogTab()
+        DeployService.getInstance().previewDeployPlan(
+            DeployRequest(
+                localPath = localPath,
+                serverId = serverId,
+                remotePath = remotePath,
+                backupDir = if (backupCheck.isSelected) backupDirField.text.trim() else null,
+                unzipDest = if (unzipCheck.isSelected) unzipDestField.text.trim() else null,
+                preCommand = effectivePre().ifBlank { null },
+                postCommand = effectivePost().ifBlank { null }
+            ),
+            logCallback = { appendLog(it) }
+        )
     }
 
     private fun startDeploy() {

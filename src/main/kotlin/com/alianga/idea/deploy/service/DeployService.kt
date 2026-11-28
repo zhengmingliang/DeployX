@@ -1008,6 +1008,103 @@ class DeployService {
         return results
     }
 
+    /**
+     * 1.1.3（docs/1.1.3-预计增强.md 3.2）：完整部署预演。
+     *
+     * 与真实执行共用同一份 [DeploymentPlan] 推导（9.1 状态机），
+     * 展示将要发生的全部内容：服务器与传输后端、启用的步骤链、
+     * 备份源→目的地、归档→解压目的地、前后置命令、待部署文件清单。
+     * **零写操作**：不执行任何命令、不备份、不上传、不解压、不执行 hook。
+     */
+    fun previewDeployPlan(request: DeployRequest, logCallback: ((String) -> Unit)? = null) {
+        val server = ServerManager.getInstance().getServer(request.serverId)
+        if (server == null) {
+            logCallback?.invoke(DeployXBundle.message("deploy.error.serverNotFound", request.serverId))
+            return
+        }
+        val syncContents = SingleDeployPaths.syncContents(request.localPath, File(request.localPath).isDirectory, request.remotePath)
+        val plan = DeploymentPlan(
+            preCommand = request.preCommand != null,
+            backup = request.backupDir != null,
+            upload = true,
+            unzip = request.unzipDest != null,
+            postCommand = request.postCommand != null
+        )
+
+        fun log(line: String) = logCallback?.invoke(line)
+        log(DeployXBundle.message("deploy.preview.header"))
+        log(DeployXBundle.message("deploy.log.server", server.displayAddress))
+        log(DeployXBundle.message("deploy.log.localPath", request.localPath))
+        log(DeployXBundle.message("deploy.log.remotePath", request.serverId, request.remotePath))
+
+        // 传输后端（与真实执行同一决策来源）
+        val backend = runCatching {
+            when (TransferService.decideMethod(
+                runCatching { TransferService.TransferMode.valueOf(com.alianga.idea.deploy.config.FileSyncSettings.getInstance().transferMode) }
+                    .getOrDefault(TransferService.TransferMode.AUTO),
+                RsyncWrapper.isRsyncAvailable()
+            ) ?: "unavailable") {
+                "rsync" -> "rsync"
+                "sftp" -> "SFTP"
+                else -> DeployXBundle.message("deploy.preview.backendUnavailable")
+            }
+        }.getOrDefault("rsync")
+        log(DeployXBundle.message("deploy.preview.backend", backend))
+        if (server.isLocal) log(DeployXBundle.message("deploy.preview.localServer"))
+
+        // 启用步骤链（与真实执行同一状态机）
+        log(DeployXBundle.message("deploy.preview.stepsHeader", plan.enabledSteps.joinToString(" → ") { DeployXBundle.message("task.progress.stage." + it.historyKey) }))
+
+        // 预检
+        log(DeployXBundle.message("deploy.preview.step.preflight"))
+
+        // 前置命令
+        if (plan.preCommand) {
+            log(DeployXBundle.message("deploy.preview.step.preCommand", request.preCommand ?: ""))
+        }
+
+        // 备份：源 → 目的地
+        if (plan.backup) {
+            val backupSource = request.backupSource?.ifBlank { null }
+                ?: SingleDeployPaths.defaultBackupSource(request.localPath, request.remotePath, syncContents)
+            log(DeployXBundle.message("deploy.preview.step.backup", backupSource, request.backupDir ?: ""))
+        } else {
+            log(DeployXBundle.message("deploy.preview.step.noBackup"))
+        }
+
+        // 上传：文件清单（部署时刻，最多展示 20 项）
+        val localFile = File(request.localPath)
+        val rels = SingleDeployPaths.relativePaths(request.localPath, syncContents)
+        log(DeployXBundle.message("deploy.preview.step.upload", rels.size))
+        val manifest = com.alianga.idea.deploy.model.PlanSnapshot.computeManifest(request.localPath, rels)
+        manifest.entries.take(20).forEach { (rel, _) ->
+            log(DeployXBundle.message("deploy.preview.fileLine", rel))
+        }
+        if (manifest.size > 20) {
+            log(DeployXBundle.message("deploy.preview.moreFiles", manifest.size - 20))
+        }
+        if (manifest.isEmpty() && rels.isNotEmpty()) {
+            log(DeployXBundle.message("deploy.preview.manifestUnavailable"))
+        }
+
+        // 解压
+        if (plan.unzip) {
+            val archiveName = localFile.name
+            val desc = com.alianga.idea.deploy.service.ArchiveDescriptor.of(archiveName)
+            log(DeployXBundle.message("deploy.preview.step.unzip", archiveName, request.unzipDest ?: "",
+                desc?.extractCommand ?: DeployXBundle.message("deploy.preview.unsupportedArchive")))
+        } else {
+            log(DeployXBundle.message("deploy.preview.step.noUnzip"))
+        }
+
+        // 后置命令
+        if (plan.postCommand) {
+            log(DeployXBundle.message("deploy.preview.step.postCommand", request.postCommand ?: ""))
+        }
+
+        log(DeployXBundle.message("deploy.preview.footer"))
+    }
+
     /** 工具：按 serverId 输出分组日志（供 cancelToken 提前退出时使用） */
     private fun groupLog(
         serverLogCallback: ((serverId: String, line: String) -> Unit)?,
