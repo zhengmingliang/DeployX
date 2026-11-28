@@ -18,9 +18,11 @@ object RsyncDownloader {
 
     private val LOG = Logger.getInstance(RsyncDownloader::class.java)
 
-    /** GitHub releases 下载地址（latest） */
+    /**
+     * GitHub releases 固定版本下载地址（1.1.3 8.3：不再使用浮动 latest，保证哈希与产物一一对应）。
+     */
     const val GITHUB_DOWNLOAD_URL =
-        "https://github.com/rn7s2/rsync-win/releases/latest/download/rsync-win.zip"
+        "https://github.com/rn7s2/rsync-win/releases/download/v0.1.3/rsync-win.zip"
 
     /** GitHub releases 页面（用于手动下载引导） */
     const val GITHUB_RELEASES_PAGE = "https://github.com/rn7s2/rsync-win/releases/"
@@ -32,14 +34,16 @@ object RsyncDownloader {
     /**
      * 各下载源的 SHA-256 校验和（小写十六进制）。
      *
-     * 供应链防护：解压执行 exe 前必须校验包体完整性，防止下载链路被劫持注入恶意二进制。
-     * - [GITHUB_DOWNLOAD_URL] 与 [MIRROR_DOWNLOAD_URL] 当前指向同一构建产物，共用同一哈希。
-     * - 上游发布新版本时需同步更新此处哈希（从 releases 页面公布的 checksum 获取）。
-     * - 哈希缺失（null）时跳过校验并记 WARN 日志（latest 浮动地址上游尚未公布 checksum 的过渡状态），
-     *   哈希存在但不匹配则直接抛 [SecurityException]，绝不解压执行。
+     * 供应链防护（1.1.3 8.3）：解压执行 exe 前必须校验包体完整性。
+     * - [GITHUB_DOWNLOAD_URL]：v0.1.3 官方 release，哈希取自 GitHub API 公布的 asset digest，
+     *   并已实际下载核对一致（6332788 字节）。
+     * - [MIRROR_DOWNLOAD_URL]：镜像当前未公布可校验的 checksum（实测返回 0 字节文件），
+     *   已从自动安装源移除；上游提供固定哈希并实测核对后才能重新启用。
+     * - 哈希缺失（null）的源一律禁止自动安装（改引导手动安装或 SFTP）；
+     *   哈希存在但不匹配则抛 [SecurityException]，绝不解压执行。
      */
     val EXPECTED_SHA256: Map<String, String?> = mapOf(
-        GITHUB_DOWNLOAD_URL to null, // TODO: 上游公布 checksum 后填入固定值
+        GITHUB_DOWNLOAD_URL to "71aace2c517f2b2d250ab0b30f9e8c9bbb5d7b234fadcfbfae3719fe503efb9d",
         MIRROR_DOWNLOAD_URL to null
     )
 
@@ -57,12 +61,15 @@ object RsyncDownloader {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    /** 校验下载包完整性；哈希存在且不匹配时抛 [SecurityException] */
-    internal fun verifyChecksum(zipFile: File, url: String) {
-        val expected = EXPECTED_SHA256[url]
+    /** 校验下载包完整性；哈希缺失或不匹配时抛 [SecurityException]，绝不解压执行 */
+    internal fun verifyChecksum(zipFile: File, url: String, expectedOverride: String? = null) {
+        val expected = expectedOverride ?: EXPECTED_SHA256[url]
         if (expected.isNullOrBlank()) {
-            LOG.warn("No pinned SHA-256 for $url; skipping integrity check (pin one in EXPECTED_SHA256)")
-            return
+            // 1.1.3 8.3：缺失哈希 → 禁止安装未校验二进制，引导手动安装或使用 SFTP
+            throw SecurityException(
+                "No pinned SHA-256 for $url; refusing to install an unverified binary. " +
+                    "Manual install from $GITHUB_RELEASES_PAGE (then set rsyncPath in settings), or switch to SFTP fallback."
+            )
         }
         val actual = sha256Hex(zipFile)
         if (!actual.equals(expected, ignoreCase = true)) {
@@ -122,6 +129,11 @@ object RsyncDownloader {
             var lastError: Throwable? = null
 
             for (url in urls) {
+                // 1.1.3 8.3：未固定哈希的下载源一律跳过（未校验二进制绝不进入执行链）
+                if (EXPECTED_SHA256[url].isNullOrBlank()) {
+                    LOG.warn("Skipping $url: no pinned SHA-256; unverified sources are never installed")
+                    continue
+                }
                 try {
                     LOG.info("Downloading rsync-win.zip from: $url")
                     val zipFile = downloadZip(url, onProgress)
@@ -138,7 +150,9 @@ object RsyncDownloader {
                 }
             }
 
-            Result.failure(lastError ?: IllegalStateException("All download sources failed"))
+            val guidance = "All verified download sources failed. " +
+                "Manual install from $GITHUB_RELEASES_PAGE (then set rsyncPath in settings), or switch to SFTP fallback."
+            Result.failure(lastError ?: IllegalStateException(guidance))
         } catch (e: Throwable) {
             LOG.error("rsync download and install failed", e)
             Result.failure(e)
@@ -166,29 +180,55 @@ object RsyncDownloader {
     }
 
     /**
-     * 解压 zip 并查找 rsync.exe。
+     * 校验后的安装：先解压到暂存目录并确认 rsync.exe 存在，成功后才替换旧安装，
+     * 避免下载/解压失败把当前可用版本删掉（1.1.3 8.3）。
+     */
+    internal fun installFrom(zipFile: File, installDir: File): File {
+        val staging = File(installDir.parentFile, installDir.name + ".staging")
+        staging.deleteRecursively()
+        try {
+            val rsyncExe = unzipTo(zipFile, staging)
+            if (installDir.exists()) {
+                installDir.deleteRecursively()
+            }
+            if (!staging.renameTo(installDir)) {
+                throw IllegalStateException("Failed to swap staged rsync install into $installDir")
+            }
+            // 目录已改名：把返回路径映射到正式安装位置
+            val relative = rsyncExe.relativeTo(staging)
+            return File(installDir, relative.path)
+        } catch (e: Throwable) {
+            staging.deleteRecursively()
+            throw e
+        }
+    }
+
+    /** 校验后的安装（使用默认安装目录） */
+    private fun unzipAndFindRsync(zipFile: File): File = installFrom(zipFile, installDir)
+
+    /**
+     * 解压 zip 到目标目录并查找 rsync.exe。
      *
      * rsync-win.zip 的结构通常是 cygwin64/ 目录下包含 rsync.exe、ssh.exe 等，
      * 也可能直接在根目录。这里递归查找第一个 rsync.exe。
+     *
+     * 1.1.3 8.3：zip slip 防护改用 Path.normalize()+startsWith(installDirPath)，
+     * 带目录边界比较，避免 `installDir-evil` 这类前缀误判。
      */
-    private fun unzipAndFindRsync(zipFile: File): File {
-        // 清理旧的安装目录
-        if (installDir.exists()) {
-            installDir.deleteRecursively()
-        }
-        installDir.mkdirs()
+    internal fun unzipTo(zipFile: File, targetDir: File): File {
+        targetDir.mkdirs()
+        val targetPath = targetDir.toPath().normalize().toAbsolutePath()
 
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                val entryFile = File(installDir, entry.name)
+                val entryFile = File(targetDir, entry.name)
                 if (entry.isDirectory) {
                     entryFile.mkdirs()
                 } else {
-                    // 防止 zip slip 攻击：确保解压路径在 installDir 内
-                    val canonicalDest = entryFile.canonicalPath
-                    val canonicalInstall = installDir.canonicalPath
-                    if (!canonicalDest.startsWith(canonicalInstall)) {
+                    // 防止 zip slip 攻击：确保解压路径在目标目录内（normalize + 目录边界）
+                    val destPath = entryFile.toPath().normalize().toAbsolutePath()
+                    if (!destPath.startsWith(targetPath)) {
                         throw SecurityException("Zip entry outside target dir: ${entry.name}")
                     }
                     entryFile.parentFile?.mkdirs()
@@ -200,7 +240,7 @@ object RsyncDownloader {
         }
 
         // 递归查找 rsync.exe
-        return findRsyncExe(installDir)
+        return findRsyncExe(targetDir)
             ?: throw IllegalStateException("rsync.exe not found in extracted archive")
     }
 
