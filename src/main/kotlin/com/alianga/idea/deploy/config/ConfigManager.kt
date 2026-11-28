@@ -136,8 +136,12 @@ class ConfigManager internal constructor(private val configDir: File) {
         }
     }
 
-    /** 内存密码缓存（加速频繁访问） */
-    private val passwordCache = mutableMapOf<String, String>()
+    /** 内存密码缓存（加速频繁访问）。1.1.3 6.2：并发读写的线程安全容器 */
+    private val passwordCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** 1.1.3 6.2：最近一次保存时凭据未能持久化的警告（null = 全部已持久化；consume 后清空） */
+    @Volatile
+    private var credentialWarning: String? = null
 
     init {
         ensureConfigDir()
@@ -179,7 +183,7 @@ class ConfigManager internal constructor(private val configDir: File) {
                     passwordCache[serverId] = existingPassword
                     true
                 } else {
-                    savePasswordToKeychain(serverId, legacyPassword)
+                    savePasswordToKeychain(serverId, legacyPassword).persisted
                 }
             }
             if (!allSaved) {
@@ -208,6 +212,26 @@ class ConfigManager internal constructor(private val configDir: File) {
     }
 
     // ==================== 密码安全存储 ====================
+
+    /**
+     * 1.1.3 6.2：密码保存结果状态。
+     * 持久化失败必须显式反馈，不得静默当作已保存（否则重启后凭据丢失）。
+     */
+    enum class PasswordSaveState {
+        /** 已写入持久化凭据库 */
+        PERSISTED,
+
+        /** PasswordSafe 不可用或仅内存存储 —— 密码仅本次会话有效 */
+        MEMORY_ONLY,
+
+        /** 写入凭据库时异常 */
+        FAILED
+    }
+
+    /** 1.1.3 6.2：结构化密码保存结果 */
+    data class PasswordSaveResult(val state: PasswordSaveState, val detail: String? = null) {
+        val persisted: Boolean get() = state == PasswordSaveState.PERSISTED
+    }
 
     /**
      * 构建服务器密码的 CredentialAttributes
@@ -258,22 +282,30 @@ class ConfigManager internal constructor(private val configDir: File) {
     }
 
     /**
-     * 保存密码到系统密钥链 (PasswordSafe)，返回是否成功写入。
+     * 保存密码到系统密钥链 (PasswordSafe)，返回结构化结果（1.1.3 6.2）。
+     * 不可用/仅内存 → MEMORY_ONLY；写入异常 → FAILED；成功 → PERSISTED。
      */
-    private fun savePasswordToKeychain(serverId: String, password: String): Boolean {
+    private fun savePasswordToKeychain(serverId: String, password: String): PasswordSaveResult {
         return try {
             val ps = passwordSafe
-            if (ps == null) {
-                LOG.warn("PasswordSafe is unavailable; password for server $serverId is only cached in memory")
-                false
-            } else {
-                ps.setPassword(passwordAttributes(serverId), password)
-                LOG.debug("Password saved to PasswordSafe for server $serverId")
-                true
+            when {
+                ps == null -> PasswordSaveResult(
+                    PasswordSaveState.MEMORY_ONLY,
+                    DeployXBundle.message("config.password.keychainUnavailable")
+                )
+                ps.isMemoryOnly -> PasswordSaveResult(
+                    PasswordSaveState.MEMORY_ONLY,
+                    DeployXBundle.message("config.password.keychainMemoryOnly")
+                )
+                else -> {
+                    ps.setPassword(passwordAttributes(serverId), password)
+                    LOG.debug("Password saved to PasswordSafe for server $serverId")
+                    PasswordSaveResult(PasswordSaveState.PERSISTED)
+                }
             }
         } catch (e: Exception) {
             LOG.warn("Failed to save password to PasswordSafe for server $serverId", e)
-            false
+            PasswordSaveResult(PasswordSaveState.FAILED, e.message)
         }
     }
 
@@ -282,10 +314,21 @@ class ConfigManager internal constructor(private val configDir: File) {
      * 1. 保存到系统密钥链 (PasswordSafe)
      * 2. 更新内存缓存
      * （不向磁盘写弱加密的 .passwords.dat，确保凭据安全）
+     *
+     * 1.1.3 6.2：返回结构化结果 —— MEMORY_ONLY / FAILED 由调用方（saveServers、UI）显式反馈，
+     * 不再静默当作已保存。
      */
-    fun savePassword(serverId: String, password: String) {
-        savePasswordToKeychain(serverId, password)
+    fun savePassword(serverId: String, password: String): PasswordSaveResult {
+        val result = savePasswordToKeychain(serverId, password)
         passwordCache[serverId] = password
+        return result
+    }
+
+    /** 1.1.3 6.2：最近一次保存后凭据未能持久化的警告（读取即清空，供 UI 显式反馈） */
+    fun consumeCredentialWarning(): String? {
+        val warning = credentialWarning
+        credentialWarning = null
+        return warning
     }
 
     /**
@@ -469,17 +512,27 @@ class ConfigManager internal constructor(private val configDir: File) {
      *
      * 密码处理：
      * - 密码单独存到 PasswordSafe，不写入 JSON 明文
-     * - 写入 JSON 时 password 字段置空，避免明文泄露
+     * - 写入 JSON 时 password 字段置空，避免明文存储
+     * - 1.1.3 6.2：凭据持久化失败（不可用 / 仅内存 / 异常）不静默 —— 记录显式警告并弹 IDE 通知
      */
     fun saveServers(servers: List<ServerConfig>, force: Boolean = false): Boolean {
         if (!ensureWritable(serversFile, force)) return false
         return try {
-            // 把密码存到 PasswordSafe
+            // 1.1.3 6.2：逐台保存凭据并收集持久化结果
+            val notPersisted = mutableListOf<String>()
             servers.forEach { server ->
                 if (server.password.isNotEmpty()) {
-                    savePassword(server.id, server.password)
+                    val result = savePassword(server.id, server.password)
+                    if (!result.persisted) {
+                        notPersisted += "${server.name.ifBlank { server.id }} [${result.state}]" +
+                            (result.detail?.let { " — $it" } ?: "")
+                    }
                 }
             }
+            credentialWarning = if (notPersisted.isEmpty()) null
+            else DeployXBundle.message("config.password.notPersisted.notification", notPersisted.joinToString("; "))
+            if (credentialWarning != null) notifyCredentialWarning()
+
             // 写入 JSON 时清空 password 字段（避免明文存储）
             val sanitized = servers.map { it.copy(password = "") }
             atomicWrite(serversFile, GSON.toJson(sanitized))
@@ -488,6 +541,20 @@ class ConfigManager internal constructor(private val configDir: File) {
         } catch (e: Exception) {
             LOG.error("Failed to save servers config", e)
             false
+        }
+    }
+
+    /** 1.1.3 6.2：凭据未持久化的显式通知（避免「保存成功」的假象） */
+    private fun notifyCredentialWarning() {
+        val app = ApplicationManager.getApplication() ?: return
+        val warning = credentialWarning ?: return
+        app.invokeLater {
+            runCatching {
+                NotificationGroupManager.getInstance()
+                    .getNotificationGroup("DeployX")
+                    .createNotification(warning, NotificationType.WARNING)
+                    .notify(null)
+            }.onFailure { LOG.warn("Failed to show credential warning notification", it) }
         }
     }
 
