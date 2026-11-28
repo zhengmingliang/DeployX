@@ -90,11 +90,32 @@ class DeployService {
         }
 
         val results = Collections.synchronizedList(mutableListOf<SyncResult>())
+        // 1.1.3 3.1：写操作前统一预检（零写操作），阻断的分组直接终态化
+        val preflightBlocked = runPreflightForGroups(
+            groups.entries.groupBy(
+                keySelector = { it.key.serverId },
+                valueTransform = { (key, items) ->
+                    key to PreflightService.Target(
+                        localBaseDir = key.sourceBaseDir,
+                        remoteBaseDir = key.remoteBaseDir,
+                        relativePaths = items.map { it.relativePath },
+                        excludePatterns = key.excludePatterns
+                    )
+                }
+            )
+        )
+        preflightBlocked.forEach { (key, error) ->
+            val groupItems = groups[key] ?: return@forEach
+            results.add(SyncResult(false, error = error))
+            saveUploadGroupHistory(key, groupItems, SyncResult(false, error = error), 0, HistoryRecord.OperationStatus.FAILED)
+        }
+        val runnableGroups = groups.filterKeys { it !in preflightBlocked }
+
         // 多服务器分组并行执行（每组内部串行，不同服务器并行）
-        if (groups.size > 1) {
-            val executor = Executors.newFixedThreadPool(groups.size.coerceAtMost(4))
+        if (runnableGroups.size > 1) {
+            val executor = Executors.newFixedThreadPool(runnableGroups.size.coerceAtMost(4))
             // 1.1.3 6.4：逐组 Future.get 收集终态，任何逃逸异常都不再消失
-            val futures = groups.map { (key, groupItems) ->
+            val futures = runnableGroups.map { (key, groupItems) ->
                 executor.submit {
                     processUploadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
                 }
@@ -108,7 +129,7 @@ class DeployService {
             }
             executor.shutdown()
         } else {
-            groups.forEach { (key, groupItems) ->
+            runnableGroups.forEach { (key, groupItems) ->
                 processUploadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
             }
         }
@@ -338,11 +359,33 @@ class DeployService {
         }
 
         val results = Collections.synchronizedList(mutableListOf<SyncResult>())
+        // 1.1.3 3.1：写操作前统一预检（零写操作），阻断的分组直接终态化
+        val preflightBlocked = runPreflightForGroups(
+            groups.entries.groupBy(
+                keySelector = { it.key.serverId },
+                valueTransform = { (key, items) ->
+                    key to PreflightService.Target(
+                        localBaseDir = key.localBaseDir,
+                        remoteBaseDir = key.remoteBaseDir,
+                        relativePaths = items.map { it.relativePath },
+                        excludePatterns = key.excludePatterns,
+                        pull = true
+                    )
+                }
+            )
+        )
+        preflightBlocked.forEach { (key, error) ->
+            val groupItems = groups[key] ?: return@forEach
+            results.add(SyncResult(false, error = error))
+            saveDownloadGroupHistory(key, groupItems, SyncResult(false, error = error), 0, HistoryRecord.OperationStatus.FAILED)
+        }
+        val runnableGroups = groups.filterKeys { it !in preflightBlocked }
+
         // 多服务器分组并行执行（每组内部串行，不同服务器并行）
-        if (groups.size > 1) {
-            val executor = Executors.newFixedThreadPool(groups.size.coerceAtMost(4))
+        if (runnableGroups.size > 1) {
+            val executor = Executors.newFixedThreadPool(runnableGroups.size.coerceAtMost(4))
             // 1.1.3 6.4：逐组 Future.get 收集终态，任何逃逸异常都不再消失
-            val futures = groups.map { (key, groupItems) ->
+            val futures = runnableGroups.map { (key, groupItems) ->
                 executor.submit {
                     processDownloadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
                 }
@@ -356,7 +399,7 @@ class DeployService {
             }
             executor.shutdown()
         } else {
-            groups.forEach { (key, groupItems) ->
+            runnableGroups.forEach { (key, groupItems) ->
                 processDownloadGroup(key, groupItems, results, serverLogCallback, logCallback, progressCallback, dryRun, cancelToken)
             }
         }
@@ -505,6 +548,16 @@ class DeployService {
         }
 
         val results = mutableListOf<DeployResult>()
+        // 1.1.3 3.1：写操作前统一预检（零写操作）——阻断错误所在服务器的分组直接终态化
+        val preflightBlocked = runPreflightForGroups(
+            groups.entries.groupBy(
+                keySelector = { it.key.serverId },
+                valueTransform = { (key, items) ->
+                    key to preflightTargetOfDeployGroup(key, items)
+                }
+            )
+        )
+
         // 1.1.3（docs/1.1.3-预计增强.md 2.2）：每组唯一终态出口 —— 结果入列、历史落库一次完成，
         // 保证每组恰好产生一条终态历史（失败/取消/异常也不例外）
         fun finalizeGroup(
@@ -569,6 +622,12 @@ class DeployService {
                 val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED,
                     DeployXBundle.message("deploy.error.serverNotFound", key.serverId))
                 groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
+                return@forEach
+            }
+            // 1.1.3 3.1：预检阻断的分组不执行任何写操作
+            preflightBlocked[key]?.let { error ->
+                groupLog(DeployXBundle.message("deploy.log.errorLog", error))
+                finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.FAILED, error)
                 return@forEach
             }
 
@@ -824,6 +883,41 @@ class DeployService {
     ) {
         if (serverLogCallback != null) serverLogCallback.invoke(serverId, line) else logCallback?.invoke(line)
     }
+
+    /**
+     * 1.1.3 3.1：批量任务写操作前的统一预检（零写操作）。
+     * 返回「分组键 → 预检失败错误文本」；阻断错误所在服务器的分组将被跳过执行。
+     */
+    private fun <K> runPreflightForGroups(
+        byServer: Map<String, List<Pair<K, PreflightService.Target>>>
+    ): Map<K, String> {
+        val blocked = mutableMapOf<K, String>()
+        byServer.forEach { (serverId, entries) ->
+            val server = ServerManager.getInstance().getServer(serverId) ?: return@forEach
+            val result = try {
+                PreflightService.getInstance().check(server, entries.map { it.second })
+            } catch (e: Exception) {
+                LOG.warn("Preflight failed for $serverId; continuing without blocking", e)
+                null
+            }
+            if (result != null && !result.pass) {
+                val message = PreflightService.getInstance().formatFailure(result)
+                entries.forEach { blocked[it.first] = message }
+            }
+        }
+        return blocked
+    }
+
+    /** DeployGroupKey → 预检目标 */
+    private fun preflightTargetOfDeployGroup(key: DeployGroupKey, items: List<DeployItem>) = PreflightService.Target(
+        localBaseDir = key.sourceBaseDir,
+        remoteBaseDir = key.remoteBaseDir,
+        relativePaths = items.map { it.relativePath },
+        backupDir = key.backupDir,
+        unzipDest = key.unzipDest,
+        firstArchiveName = items.map { it.relativePath }.firstOrNull { BackupService.archiveCommandFor(it) != null },
+        excludePatterns = key.excludePatterns
+    )
 
     /**
      * 完整部署
