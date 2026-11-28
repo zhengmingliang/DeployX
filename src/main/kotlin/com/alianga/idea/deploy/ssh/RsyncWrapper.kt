@@ -91,7 +91,7 @@ class RsyncWrapper {
             // 构建 rsync 命令
             val cmd = buildRsyncCommand(localPath, remotePath, serverConfig, options, auth.commandPrefix, auth.keyFile)
             val cmdStr = maskPassword(cmd).joinToString(" ")
-            LOG.info("Executing rsync: ${maskPassword(cmd).joinToString(" ")}")
+            LOG.info("Executing rsync: ${com.alianga.idea.deploy.util.SecretRedactor.redact(maskPassword(cmd).joinToString(" "))}")
             logCallback?.invoke("[CMD] $cmdStr")
 
             // 执行命令
@@ -224,7 +224,7 @@ class RsyncWrapper {
             // 构建并执行 rsync 命令（buildRsyncCommand 会根据方向处理源和目标）
             val cmd = buildRsyncCommand(localPath, remotePath, serverConfig, pullOptions, auth.commandPrefix, auth.keyFile)
             val cmdStr = maskPassword(cmd).joinToString(" ")
-            LOG.info("Executing rsync pull: $cmdStr")
+            LOG.info("Executing rsync pull: ${com.alianga.idea.deploy.util.SecretRedactor.redact(cmdStr)}")
             logCallback?.invoke("[CMD] PULL: $cmdStr")
 
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
@@ -366,7 +366,7 @@ class RsyncWrapper {
                 sourceBase, remoteBase, serverConfig, options, auth.commandPrefix, auth.keyFile, filesFromTemp
             )
             val cmdStr = maskPassword(cmd).joinToString(" ")
-            LOG.info("Executing rsync files-from: $cmdStr")
+            LOG.info("Executing rsync files-from: ${com.alianga.idea.deploy.util.SecretRedactor.redact(cmdStr)}")
             logCallback?.invoke("[CMD] $cmdStr")
             logCallback?.invoke("[FILES-FROM]")
             relativePaths.forEach { logCallback?.invoke("  $it") }
@@ -560,7 +560,7 @@ class RsyncWrapper {
                 localBase, remoteBase, serverConfig, pullOptions, auth.commandPrefix, auth.keyFile, filesFromTemp
             )
             val cmdStr = maskPassword(cmd).joinToString(" ")
-            LOG.info("Executing rsync pull files-from: $cmdStr")
+            LOG.info("Executing rsync pull files-from: ${com.alianga.idea.deploy.util.SecretRedactor.redact(cmdStr)}")
             logCallback?.invoke("[CMD] PULL files-from: $cmdStr")
             logCallback?.invoke("[FILES-FROM]")
             filePaths.forEach { logCallback?.invoke("  $it") }

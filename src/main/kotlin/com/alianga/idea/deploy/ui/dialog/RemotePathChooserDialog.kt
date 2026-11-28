@@ -309,7 +309,8 @@ class RemotePathChooserDialog(
                             LOG.info("Connected successfully, executing ls command...")
                             val lsResult = connection.executeCommand("cd -- ${RemotePathUtils.shellQuote(normalizedPath)} && ls -1F")
                             LOG.info("ls command result - success: ${lsResult.success}, exitCode: ${lsResult.exitCode}")
-                            LOG.info("ls output: ${lsResult.output}")
+                            // 1.1.3 7.2：完整目录清单不再以 INFO 记入 IDE 日志（降为 DEBUG，且经脱敏）
+                            LOG.debug("ls output: ${com.alianga.idea.deploy.util.SecretRedactor.redact(lsResult.output)}")
                             if (lsResult.error.isNotBlank()) {
                                 LOG.warn("ls error: ${lsResult.error}")
                             }

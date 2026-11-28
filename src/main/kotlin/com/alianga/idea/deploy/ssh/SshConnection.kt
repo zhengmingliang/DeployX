@@ -241,7 +241,8 @@ class SshConnection(private val serverConfig: ServerConfig) {
             throw e
         } catch (e: Exception) {
             runCatching { channel?.disconnect() }
-            LOG.error("Command execution failed: $command", e)
+            // 1.1.3 7.2：命令可能包含 token/密码等敏感参数，IDE 日志统一脱敏
+            LOG.error("Command execution failed: ${com.alianga.idea.deploy.util.SecretRedactor.redact(command)}", e)
             CommandResult(false, "", e.message ?: "Unknown error", -1)
         }
     }
