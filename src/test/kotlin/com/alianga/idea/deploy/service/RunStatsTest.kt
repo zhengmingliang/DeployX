@@ -51,7 +51,7 @@ class RunStatsTest {
     @Test
     fun computesAvgStageDurationBackendAndErrors() {
         val events = listOf(
-            ev("r1", "s1", "upload", "running", backend = "rsync")  // RUNNING 事件不带耗时,
+            ev("r1", "s1", "upload", "running", backend = "rsync"),  // RUNNING 事件不带耗时
             ev("r1", "s1", "upload", "ok", durationMs = 200, backend = "rsync"),
             ev("r2", "s2", "upload", "ok", durationMs = 300, backend = "SFTP"),
             ev("r3", "s3", "upload", "fail", durationMs = 500, backend = "rsync", attempts = 3, errorCode = "NETWORK"),
