@@ -1,6 +1,7 @@
 package com.alianga.idea.deploy.config
 
 import com.alianga.idea.deploy.DeployXBundle
+import com.alianga.idea.deploy.model.EnvironmentProfile
 import com.alianga.idea.deploy.model.HistoryRecord
 import com.alianga.idea.deploy.model.MappingConfig
 import com.alianga.idea.deploy.model.RollbackRecord
@@ -50,6 +51,8 @@ class ConfigManager internal constructor(private val configDir: File) {
     private val historyFile = File(configDir, "history.json")
     private val rollbackHistoryFile = File(configDir, "rollback_history.json")
     private val scriptsFile = File(configDir, "scripts.json")
+    /** 1.1.3 3.4：环境配置 */
+    private val environmentsFile = File(configDir, "environments.json")
     /** 旧版密码备份仅在成功迁移到持久化 PasswordSafe 后删除。 */
     private val passwordBackupFile = File(configDir, ".passwords.dat")
 
@@ -670,6 +673,31 @@ class ConfigManager internal constructor(private val configDir: File) {
             true
         } catch (e: Exception) {
             LOG.error("Failed to save scripts config", e)
+            false
+        }
+    }
+
+    // ==================== 环境配置（1.1.3 3.4） ====================
+
+    /** 结构化读取环境配置 */
+    fun loadEnvironmentsResult(): LoadResult<List<EnvironmentProfile>> {
+        val type = object : TypeToken<List<EnvironmentProfile>>() {}.type
+        return readList(environmentsFile, type)
+    }
+
+    /** 读取所有环境配置（兼容 API）。损坏时返回空列表；请配合 [isCorrupted] 使用。 */
+    fun loadEnvironments(): List<EnvironmentProfile> =
+        (loadEnvironmentsResult() as? LoadResult.Success)?.data ?: emptyList()
+
+    /** 保存环境配置（原子写；损坏写保护期间拒绝覆盖，返回 false） */
+    fun saveEnvironments(environments: List<EnvironmentProfile>, force: Boolean = false): Boolean {
+        if (!ensureWritable(environmentsFile, force)) return false
+        return try {
+            atomicWrite(environmentsFile, GSON.toJson(environments))
+            LOG.info("Saved ${environments.size} environments to config")
+            true
+        } catch (e: Exception) {
+            LOG.error("Failed to save environments config", e)
             false
         }
     }
