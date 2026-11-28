@@ -319,7 +319,7 @@ class DeployService {
                 if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL && transferResult.success) {
                     // 1.1.3 2.2：文件已上传但后置命令失败 → 部分成功终态，结果与历史不得显示成功
                     groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
-                    finalizeUploadGroup(HistoryRecord.OperationStatus.PARTIAL_SUCCESS,
+                    finalizeUploadGroup(DeploymentStateMachine.deriveFromStepResultsMap(steps),
                         DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error),
                         transferResult, steps)
                     return
@@ -834,7 +834,9 @@ class DeployService {
                             steps["unzip"] = if (allExtracted) "ok" else "fail"
                             if (!allExtracted) {
                                 // 1.1.3 2.2：上传已生效但解压失败 → 部分成功终态（不算完整成功）
-                                val result = finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.PARTIAL_SUCCESS,
+                                // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与单路径一致）
+                                val result = finalizeGroup(key, groupItems, taskId, startTime, server,
+                                    DeploymentStateMachine.deriveFromStepResultsMap(steps),
                                     DeployXBundle.message("deploy.error.unzipFailed", firstError),
                                     backupPath = backupPath, steps = steps, syncResult = uploadResult)
                                 groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
@@ -869,7 +871,9 @@ class DeployService {
                     if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
                         // 1.1.3 2.2：文件已生效但后置命令失败 → 部分成功终态，通知、结果、历史和报告均不得显示完整成功
                         groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
-                        finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.PARTIAL_SUCCESS,
+                        // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与单路径一致）
+                        finalizeGroup(key, groupItems, taskId, startTime, server,
+                            DeploymentStateMachine.deriveFromStepResultsMap(steps),
                             DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error),
                             backupPath = backupPath, steps = steps, syncResult = uploadResult)
                         return@forEach
@@ -1215,8 +1219,8 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.unzipSuccess", request.unzipDest))
                 } else {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.unzipFailedErrorLog", unzipResult.error ?: ""))
-                    // 1.1.3 2.2：上传已生效但解压失败 → 部分成功终态
-                    saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.PARTIAL_SUCCESS, backupPath, steps)
+                    // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与批量一致）
+                    saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps)
                     return DeployResult(
                         success = false,
                         taskId = taskId,
@@ -1257,7 +1261,8 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
                     val duration = System.currentTimeMillis() - startTime
                     val error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
-                    saveHistory(request, transferResult, startTime, HistoryRecord.OperationStatus.PARTIAL_SUCCESS, backupPath, steps)
+                    // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与批量一致）
+                    saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps)
                     val reportGroup = ReportBuilder.buildReportGroup(
                         server = server,
                         sourceBaseDir = request.localPath,
