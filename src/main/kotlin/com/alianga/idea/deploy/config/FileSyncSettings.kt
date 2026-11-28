@@ -46,7 +46,9 @@ class FileSyncSettings : PersistentStateComponent<FileSyncSettings.State> {
         // 远程文件浏览器：每个服务器上次打开的远程目录（serverId -> path）
         var browserLastPaths: MutableMap<String, String> = java.util.LinkedHashMap(),
         // 远程文件浏览器：每个服务器手动输入并成功进入过的路径历史（serverId -> [paths]）
-        var browserPathHistory: MutableMap<String, MutableList<String>> = java.util.LinkedHashMap()
+        var browserPathHistory: MutableMap<String, MutableList<String>> = java.util.LinkedHashMap(),
+        // 1.1.3 3.3：解压/后置命令失败或取消时，自动用本次部署的备份恢复服务器（需已启用备份；默认关闭）
+        var autoRollbackOnFailure: Boolean = false
     )
 
     private var myState = State()
@@ -101,6 +103,11 @@ class FileSyncSettings : PersistentStateComponent<FileSyncSettings.State> {
     var rsyncOptions: String
         get() = myState.rsyncOptions
         set(value) { myState.rsyncOptions = value }
+
+    /** 1.1.3 3.3：失败/取消自动补偿（用本次部署备份立即恢复） */
+    var autoRollbackOnFailure: Boolean
+        get() = myState.autoRollbackOnFailure
+        set(value) { myState.autoRollbackOnFailure = value }
 
     var sshpassAvailable: Boolean
         get() = myState.sshpassAvailable

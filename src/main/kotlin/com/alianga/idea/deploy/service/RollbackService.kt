@@ -30,6 +30,47 @@ class RollbackService {
     }
 
     /**
+     * 1.1.3（docs/1.1.3-预计增强.md 3.3）：自动补偿 —— 立即使用本次部署的备份恢复服务器状态。
+     *
+     * 与手动回滚的差异：
+     * - 不做回滚前再备份（服务器当前状态即失败部署现场，恢复时保留报告与日志）
+     * - 不写独立回滚历史（补偿结果记录在本次部署的终态历史与步骤链中）
+     * - 返回 (是否成功, 错误信息)；补偿失败由调用方升级提示并保留现场
+     */
+    fun compensate(
+        server: com.alianga.idea.deploy.model.ServerConfig,
+        backupFile: String,
+        targetPath: String,
+        log: (String) -> Unit
+    ): Pair<Boolean, String?> {
+        val connection = SshConnection(server)
+        return try {
+            if (!connection.connect()) {
+                log(DeployXBundle.message("deploy.log.compensationConnectFailed"))
+                return false to DeployXBundle.message("rollback.error.connectFailed")
+            }
+            try {
+                val cmd = RollbackCommands.restore(backupFile, targetPath)
+                log("$ $cmd")
+                val result = connection.executeCommand(cmd)
+                if (result.success) {
+                    log(DeployXBundle.message("deploy.log.compensated", backupFile))
+                    true to null
+                } else {
+                    log(DeployXBundle.message("deploy.log.compensationFailed", result.error.ifBlank { result.output }))
+                    false to (result.error.ifBlank { result.output })
+                }
+            } finally {
+                connection.disconnect()
+            }
+        } catch (e: Exception) {
+            LOG.warn("Auto-compensation failed for backup $backupFile", e)
+            log(DeployXBundle.message("deploy.log.compensationFailed", e.message ?: ""))
+            false to (e.message ?: "compensation failed")
+        }
+    }
+
+    /**
      * 检查一条历史记录是否可以回滚
      *
      * 可回滚条件：

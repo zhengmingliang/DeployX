@@ -32,6 +32,12 @@ class GeneralSettingsPanel : com.alianga.idea.deploy.ui.ViewportWidthPanel(Borde
         settings.systemNotification
     )
 
+    /** 1.1.3 3.3：失败/取消时自动用本次部署备份恢复服务器 */
+    private val autoRollbackCheck = JBCheckBox(
+        DeployXBundle.message("settings.autoRollback.label"),
+        settings.autoRollbackOnFailure
+    ).apply { toolTipText = DeployXBundle.message("settings.autoRollback.tip") }
+
     /** 日志字体大小：8-36pt，步进 1 */
     private val logFontSizeSpinner = JSpinner(
         SpinnerNumberModel(settings.logFontSize, 8, 36, 1)
@@ -61,6 +67,9 @@ class GeneralSettingsPanel : com.alianga.idea.deploy.ui.ViewportWidthPanel(Borde
             .addComponent(systemNotificationCheck)
             .addComponent(wrapText(DeployXBundle.message("settings.general.systemNotification.desc")))
             .addVerticalGap(8)
+            .addComponent(autoRollbackCheck)
+            .addComponent(wrapText(DeployXBundle.message("settings.autoRollback.tip")))
+            .addVerticalGap(8)
             .addLabeledComponent(DeployXBundle.message("settings.general.logFontSize"), logFontSizeSpinner)
             .addComponent(wrapText(DeployXBundle.message("settings.general.logFontSize.desc")))
             .panel
@@ -88,6 +97,7 @@ class GeneralSettingsPanel : com.alianga.idea.deploy.ui.ViewportWidthPanel(Borde
     fun isModified(): Boolean {
         return languagePanel.isModified() ||
                 systemNotificationCheck.isSelected != settings.systemNotification ||
+                autoRollbackCheck.isSelected != settings.autoRollbackOnFailure ||
                 (logFontSizeSpinner.value as Int) != settings.logFontSize
     }
 
@@ -97,12 +107,14 @@ class GeneralSettingsPanel : com.alianga.idea.deploy.ui.ViewportWidthPanel(Borde
     fun apply() {
         languagePanel.apply()
         settings.systemNotification = systemNotificationCheck.isSelected
+        settings.autoRollbackOnFailure = autoRollbackCheck.isSelected
         settings.logFontSize = logFontSizeSpinner.value as Int
     }
 
     fun reset() {
         languagePanel.reset()
         systemNotificationCheck.isSelected = settings.systemNotification
+        autoRollbackCheck.isSelected = settings.autoRollbackOnFailure
         logFontSizeSpinner.value = settings.logFontSize
     }
 }

@@ -834,10 +834,12 @@ class DeployService {
                             steps["unzip"] = if (allExtracted) "ok" else "fail"
                             if (!allExtracted) {
                                 // 1.1.3 2.2：上传已生效但解压失败 → 部分成功终态（不算完整成功）
+                                // 1.1.3 3.3：自动补偿（可选配置）——立即用本次备份恢复
+                                val compensationNote = tryCompensate(server, backupPath, key.remoteBaseDir, groupLog, steps)
                                 // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与单路径一致）
                                 val result = finalizeGroup(key, groupItems, taskId, startTime, server,
                                     DeploymentStateMachine.deriveFromStepResultsMap(steps),
-                                    DeployXBundle.message("deploy.error.unzipFailed", firstError),
+                                    DeployXBundle.message("deploy.error.unzipFailed", firstError) + compensationNote,
                                     backupPath = backupPath, steps = steps, syncResult = uploadResult)
                                 groupLog(DeployXBundle.message("deploy.log.errorLog", result.error ?: ""))
                                 return@forEach
@@ -871,10 +873,12 @@ class DeployService {
                     if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
                         // 1.1.3 2.2：文件已生效但后置命令失败 → 部分成功终态，通知、结果、历史和报告均不得显示完整成功
                         groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
+                        // 1.1.3 3.3：自动补偿（可选配置）——文件已生效但部署未完成时立即用本次备份恢复
+                        val compensationNote = tryCompensate(server, backupPath, key.remoteBaseDir, groupLog, steps)
                         // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与单路径一致）
                         finalizeGroup(key, groupItems, taskId, startTime, server,
                             DeploymentStateMachine.deriveFromStepResultsMap(steps),
-                            DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error),
+                            DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error) + compensationNote,
                             backupPath = backupPath, steps = steps, syncResult = uploadResult)
                         return@forEach
                     }
@@ -889,8 +893,13 @@ class DeployService {
             } catch (e: DeployCancelledException) {
                 // 1.1.3 2.2：取消写 CANCELLED 终态历史（含已完成步骤与传输信息）
                 groupLog(DeployXBundle.message("toolwindow.log.aborted"))
+                // 1.1.3 3.3：取消补偿——传输已开始（可能有部分文件落地）且启用了备份时恢复现场
+                val compensationNote = if (syncResult != null) {
+                    tryCompensate(server, backupPath, key.remoteBaseDir, groupLog, steps)
+                } else ""
                 finalizeGroup(key, groupItems, taskId, startTime, server, HistoryRecord.OperationStatus.CANCELLED,
-                    DeployXBundle.message("deploy.error.cancelled"), backupPath = backupPath, steps = steps, syncResult = syncResult)
+                    DeployXBundle.message("deploy.error.cancelled") + compensationNote,
+                    backupPath = backupPath, steps = steps, syncResult = syncResult)
             } catch (e: Exception) {
                 // 1.1.3 2.2：异常写 FAILED 终态历史
                 LOG.error("Batch deploy group failed", e)
@@ -943,6 +952,34 @@ class DeployService {
             }
         }
         return blocked
+    }
+
+    /**
+     * 1.1.3（docs/1.1.3-预计增强.md 3.3）：失败/取消自动补偿（可选配置 autoRollbackOnFailure）。
+     * 有本次部署备份时立即用备份恢复服务器；结果写入步骤链（compensation=ok/fail/skip）。
+     * 返回需附加到错误信息末尾的补偿说明（无补偿时为空串）。
+     */
+    private fun tryCompensate(
+        server: com.alianga.idea.deploy.model.ServerConfig,
+        backupPath: String?,
+        remoteBaseDir: String,
+        log: (String) -> Unit,
+        steps: MutableMap<String, String>
+    ): String {
+        if (!com.alianga.idea.deploy.config.FileSyncSettings.getInstance().autoRollbackOnFailure) return ""
+        if (backupPath.isNullOrBlank()) {
+            steps["compensation"] = "skip"
+            return ""
+        }
+        log(DeployXBundle.message("deploy.log.compensating", backupPath))
+        val (ok, err) = RollbackService.getInstance().compensate(server, backupPath, remoteBaseDir, log)
+        steps["compensation"] = if (ok) "ok" else "fail"
+        return if (ok) {
+            "\n" + DeployXBundle.message("deploy.log.compensated", backupPath)
+        } else {
+            // 补偿失败升级提示：明确告知现场可能残留本次部署文件，需手动回滚
+            "\n" + DeployXBundle.message("deploy.log.compensationFailed", err ?: "")
+        }
     }
 
     /** DeployGroupKey → 预检目标 */
@@ -1219,6 +1256,8 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.unzipSuccess", request.unzipDest))
                 } else {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.unzipFailedErrorLog", unzipResult.error ?: ""))
+                    // 1.1.3 3.3：自动补偿（可选配置）——立即用本次备份恢复
+                    val compensationNote = tryCompensate(server, backupPath, request.remotePath, logCallback ?: {}, steps)
                     // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与批量一致）
                     saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps)
                     return DeployResult(
@@ -1227,7 +1266,7 @@ class DeployService {
                         backupPath = backupPath,
                         transferredFiles = transferResult.transferredFiles,
                         totalSize = transferResult.totalSize,
-                        error = DeployXBundle.message("deploy.error.unzipFailed", unzipResult.error ?: ""),
+                        error = DeployXBundle.message("deploy.error.unzipFailed", unzipResult.error ?: "") + compensationNote,
                         duration = System.currentTimeMillis() - startTime
                     )
                 }
@@ -1261,6 +1300,8 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
                     val duration = System.currentTimeMillis() - startTime
                     val error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
+                    // 1.1.3 3.3：自动补偿（可选配置）——文件已生效但部署未完成时立即用本次备份恢复
+                    val compensationNote = tryCompensate(server, backupPath, request.remotePath, logCallback ?: {}, steps)
                     // 1.1.3 9.1：终态由状态机按步骤结果统一推导（与批量一致）
                     saveHistory(request, transferResult, startTime, DeploymentStateMachine.deriveFromStepResultsMap(steps), backupPath, steps)
                     val reportGroup = ReportBuilder.buildReportGroup(
@@ -1283,7 +1324,7 @@ class DeployService {
                         transferredFiles = transferResult.transferredFiles,
                         totalSize = transferResult.totalSize,
                         duration = duration,
-                        error = error,
+                        error = error + compensationNote,
                         reportGroup = reportGroup
                     )
                 }
@@ -1324,6 +1365,10 @@ class DeployService {
         } catch (e: DeployCancelledException) {
             // 1.1.3 2.2：取消写 CANCELLED 终态历史（含已完成步骤与传输信息）
             logCallback?.invoke(DeployXBundle.message("toolwindow.log.aborted"))
+            // 1.1.3 3.3：取消补偿——传输已开始且启用了备份时恢复现场
+            if (syncResult != null) {
+                tryCompensate(server, backupPath, request.remotePath, logCallback ?: {}, steps)
+            }
             saveHistory(request, syncResult ?: SyncResult(false, error = DeployXBundle.message("transfer.cancelled")),
                 startTime, HistoryRecord.OperationStatus.CANCELLED, backupPath, steps)
             return DeployResult(
