@@ -16,5 +16,9 @@ data class DeployRequest(
     /** 上传前在远程服务器执行的命令 */
     val preCommand: String? = null,
     /** 上传后在远程服务器执行的命令 */
-    val postCommand: String? = null
+    val postCommand: String? = null,
+    /** 1.1.3：上传前命令失败语义（FAIL=中止部署 / WARN=仅警告继续） */
+    val preCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL,
+    /** 1.1.3：上传后命令失败语义（FAIL=计入整体失败 / WARN=仅警告继续） */
+    val postCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL
 )

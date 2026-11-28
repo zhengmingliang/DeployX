@@ -1,6 +1,7 @@
 package com.alianga.idea.deploy.ui.settings
 
 import com.alianga.idea.deploy.DeployXBundle
+import com.alianga.idea.deploy.model.CommandFailurePolicy
 import com.alianga.idea.deploy.model.MappingConfig
 import com.alianga.idea.deploy.model.ServerConfig
 import com.alianga.idea.deploy.model.ScriptRunContext
@@ -59,6 +60,10 @@ class MappingEditDialog(
     private val excludeField = JBTextField()
     private val preCommandEnabledCheck = JBCheckBox(DeployXBundle.message("dialog.mapping.checkbox.enablePreCommand"))
     private val postCommandEnabledCheck = JBCheckBox(DeployXBundle.message("dialog.mapping.checkbox.enablePostCommand"))
+
+    /** 1.1.3：命令失败语义 —— 勾选表示 WARN（仅警告继续），不勾选为 FAIL（默认：前置中止/后置计入失败） */
+    private val preWarnOnlyCheck = JBCheckBox(DeployXBundle.message("dialog.mapping.checkbox.preWarnOnly"))
+    private val postWarnOnlyCheck = JBCheckBox(DeployXBundle.message("dialog.mapping.checkbox.postWarnOnly"))
     private val autoCdCheck = JBCheckBox(DeployXBundle.message("dialog.mapping.checkbox.autoCd"), false)
 
     // 子选项块标签引用（渐进披露：未勾选对应功能时随输入框一起隐藏）
@@ -242,6 +247,9 @@ class MappingEditDialog(
         postCommandEnabledCheck.isSelected = mapping.effectivePostCommandEnabled
         preCommandField.isEnabled = mapping.effectivePreCommandEnabled
         postCommandField.isEnabled = mapping.effectivePostCommandEnabled
+        // 1.1.3：命令失败语义
+        preWarnOnlyCheck.isSelected = mapping.preCommandFailurePolicy == CommandFailurePolicy.WARN
+        postWarnOnlyCheck.isSelected = mapping.postCommandFailurePolicy == CommandFailurePolicy.WARN
 
         // 检测自动 cd 模式
         val remoteDir = mapping.remoteDir
@@ -282,9 +290,13 @@ class MappingEditDialog(
         val pre = preCommandEnabledCheck.isSelected
         preCommandLabel.isVisible = pre
         preCommandField.isVisible = pre
+        preWarnOnlyCheck.isVisible = pre
+        preWarnOnlyCheck.isEnabled = pre
         val post = postCommandEnabledCheck.isSelected
         postCommandLabel.isVisible = post
         postCommandField.isVisible = post
+        postWarnOnlyCheck.isVisible = post
+        postWarnOnlyCheck.isEnabled = post
         autoCdCheck.isVisible = pre || post
     }
 
@@ -305,9 +317,11 @@ class MappingEditDialog(
             .addVerticalGap(JBUI.scale(12))
             .addComponent(preCommandEnabledCheck)
             .addLabeledComponent(preCommandLabel, preCommandField)
+            .addComponent(preWarnOnlyCheck)
             .addVerticalGap(JBUI.scale(4))
             .addComponent(postCommandEnabledCheck)
             .addLabeledComponent(postCommandLabel, postCommandField)
+            .addComponent(postWarnOnlyCheck)
             .addComponent(autoCdCheck)
             .panel
 
@@ -381,7 +395,9 @@ class MappingEditDialog(
             preCommandEnabled = preCommandEnabledCheck.isSelected,
             preCommand = preCommand,
             postCommandEnabled = postCommandEnabledCheck.isSelected,
-            postCommand = postCommand
+            postCommand = postCommand,
+            preCommandFailurePolicy = if (preWarnOnlyCheck.isSelected) CommandFailurePolicy.WARN else CommandFailurePolicy.FAIL,
+            postCommandFailurePolicy = if (postWarnOnlyCheck.isSelected) CommandFailurePolicy.WARN else CommandFailurePolicy.FAIL
         )
     }
 }

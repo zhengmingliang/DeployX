@@ -13,5 +13,9 @@ data class UploadItem(
     val relativePath: String,
     val excludePatterns: List<String> = emptyList(),
     val preCommand: String? = null,
-    val postCommand: String? = null
+    val postCommand: String? = null,
+    /** 1.1.3：上传前命令失败语义（FAIL=中止上传 / WARN=仅警告继续） */
+    val preCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL,
+    /** 1.1.3：上传后命令失败语义（FAIL=计入整体失败 / WARN=仅警告继续） */
+    val postCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL
 )

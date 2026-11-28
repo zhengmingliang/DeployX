@@ -90,7 +90,9 @@ class QuickPushAction : AbstractDeployAction<UploadItem>() {
                 relativePath = resolved.relativePath,
                 excludePatterns = mapping.exclude,
                 preCommand = if (selection.executePreCommand && mapping.effectivePreCommandEnabled) mapping.preCommand.ifBlank { null } else null,
-                postCommand = if (selection.executePostCommand && mapping.effectivePostCommandEnabled) mapping.postCommand.ifBlank { null } else null
+                postCommand = if (selection.executePostCommand && mapping.effectivePostCommandEnabled) mapping.postCommand.ifBlank { null } else null,
+                preCommandFailurePolicy = mapping.preCommandFailurePolicy,
+                postCommandFailurePolicy = mapping.postCommandFailurePolicy
             )
         }
     }

@@ -58,7 +58,15 @@ data class MappingConfig(
 
     /** 上传后在远程服务器执行的命令 */
     @SerializedName("post_command")
-    val postCommand: String = ""
+    val postCommand: String = "",
+
+    /** 1.1.3：上传前命令失败语义（FAIL=中止部署 / WARN=仅警告继续），旧配置缺省为 FAIL */
+    @SerializedName("pre_command_failure_policy")
+    val preCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL,
+
+    /** 1.1.3：上传后命令失败语义（FAIL=计入整体失败 / WARN=仅警告继续），旧配置缺省为 FAIL */
+    @SerializedName("post_command_failure_policy")
+    val postCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL
 ) {
     companion object {
         fun generateId(): String =

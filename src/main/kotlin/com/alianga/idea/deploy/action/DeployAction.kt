@@ -48,7 +48,9 @@ class DeployAction : AbstractDeployAction<DeployItem>() {
                 backupSource = if (mapping.backupEnabled) mapping.backupSource.ifBlank { null } else null,
                 unzipDest = if (mapping.unzipEnabled) mapping.unzipDest.ifBlank { null } else null,
                 preCommand = if (mapping.effectivePreCommandEnabled) mapping.preCommand.ifBlank { null } else null,
-                postCommand = if (mapping.effectivePostCommandEnabled) mapping.postCommand.ifBlank { null } else null
+                postCommand = if (mapping.effectivePostCommandEnabled) mapping.postCommand.ifBlank { null } else null,
+                preCommandFailurePolicy = mapping.preCommandFailurePolicy,
+                postCommandFailurePolicy = mapping.postCommandFailurePolicy
             )
         }
     }

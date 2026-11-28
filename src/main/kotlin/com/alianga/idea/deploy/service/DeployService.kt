@@ -33,7 +33,9 @@ class DeployService {
         val remoteBaseDir: String,
         val excludePatterns: List<String>,
         val preCommand: String?,
-        val postCommand: String?
+        val postCommand: String?,
+        val preCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL,
+        val postCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL
     )
 
     data class DeployGroupKey(
@@ -46,7 +48,9 @@ class DeployService {
         val backupSource: String?,
         val unzipDest: String?,
         val preCommand: String?,
-        val postCommand: String?
+        val postCommand: String?,
+        val preCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL,
+        val postCommandFailurePolicy: CommandFailurePolicy = CommandFailurePolicy.FAIL
     )
 
     data class DownloadGroupKey(
@@ -80,7 +84,9 @@ class DeployService {
                 remoteBaseDir = it.remoteBaseDir.trimEnd('/'),
                 excludePatterns = it.excludePatterns,
                 preCommand = it.preCommand,
-                postCommand = it.postCommand
+                postCommand = it.postCommand,
+                preCommandFailurePolicy = it.preCommandFailurePolicy,
+                postCommandFailurePolicy = it.postCommandFailurePolicy
             )
         }
 
@@ -185,7 +191,23 @@ class DeployService {
                 )
                 steps["pre"] = if (preResult.success) "ok" else "fail"
                 if (!streamedPre && preResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.preOutput", preResult.output.trim()))
-                if (!preResult.success) groupLog(DeployXBundle.message("deploy.log.preCommandFailedBatch", preResult.exitCode, preResult.error))
+                if (!preResult.success) {
+                    // 1.1.3：FAIL 策略下前置命令失败即中止上传，不再继续写服务器
+                    if (key.preCommandFailurePolicy == CommandFailurePolicy.FAIL) {
+                        groupLog(DeployXBundle.message("deploy.log.preCommandAborted", preResult.exitCode, preResult.error))
+                        val result = SyncResult(
+                            false,
+                            duration = System.currentTimeMillis() - startTime,
+                            error = DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error)
+                        )
+                        results.add(result)
+                        if (!dryRun) {
+                            saveUploadGroupHistory(key, groupItems, result, result.duration, HistoryRecord.OperationStatus.FAILED, steps)
+                        }
+                        return
+                    }
+                    groupLog(DeployXBundle.message("deploy.log.preCommandFailedBatch", preResult.exitCode, preResult.error))
+                }
             } else if (isLocal && !dryRun && (!key.preCommand.isNullOrBlank() || !key.postCommand.isNullOrBlank())) {
                 groupLog(DeployXBundle.message("deploy.log.skipCommandsForLocal"))
             }
@@ -241,6 +263,17 @@ class DeployService {
                 )
                 steps["post"] = if (postResult.success) "ok" else "fail"
                 if (!streamedPost && postResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
+                if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
+                    // 1.1.3：FAIL 策略下后置命令失败计入整体失败，结果与历史不得显示成功
+                    groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
+                    val failedResult = resultWithReport.copy(
+                        success = false,
+                        error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
+                    )
+                    results.add(failedResult)
+                    saveUploadGroupHistory(key, groupItems, failedResult, System.currentTimeMillis() - startTime, HistoryRecord.OperationStatus.FAILED, steps)
+                    return
+                }
                 if (!postResult.success) groupLog(DeployXBundle.message("deploy.log.postCommandFailedBatch", postResult.exitCode, postResult.error))
             }
 
@@ -396,7 +429,9 @@ class DeployService {
                 backupSource = it.backupSource?.trimEnd('/'),
                 unzipDest = it.unzipDest?.trimEnd('/'),
                 preCommand = it.preCommand?.ifBlank { null },
-                postCommand = it.postCommand?.ifBlank { null }
+                postCommand = it.postCommand?.ifBlank { null },
+                preCommandFailurePolicy = it.preCommandFailurePolicy,
+                postCommandFailurePolicy = it.postCommandFailurePolicy
             )
         }
 
@@ -491,8 +526,25 @@ class DeployService {
                     )
                     steps["pre"] = if (preResult.success) "ok" else "fail"
                     if (!streamedPre && preResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.preOutput", preResult.output.trim()))
-                    if (!preResult.success) groupLog(DeployXBundle.message("deploy.log.preCommandExecuteFailed", preResult.exitCode, preResult.error))
-                    else groupLog(DeployXBundle.message("deploy.log.preCommandSuccess"))
+                    if (!preResult.success) {
+                        // 1.1.3：FAIL 策略下前置命令失败即终止部署，备份和上传均不得执行
+                        if (key.preCommandFailurePolicy == CommandFailurePolicy.FAIL) {
+                            groupLog(DeployXBundle.message("deploy.log.preCommandAborted", preResult.exitCode, preResult.error))
+                            val error = DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error)
+                            val result = DeployResult(
+                                false,
+                                taskId = taskId,
+                                error = error,
+                                duration = System.currentTimeMillis() - startTime
+                            )
+                            results.add(result)
+                            saveGroupHistory(key, groupItems, SyncResult(false, error = error), result.duration, HistoryRecord.OperationStatus.FAILED, steps = steps)
+                            return@forEach
+                        }
+                        groupLog(DeployXBundle.message("deploy.log.preCommandExecuteFailed", preResult.exitCode, preResult.error))
+                    } else {
+                        groupLog(DeployXBundle.message("deploy.log.preCommandSuccess"))
+                    }
                 }
 
                 // 步骤 2: 备份（在上传之前执行，确保备份的是旧版本）-- LOCAL 服务器跳过
@@ -646,6 +698,38 @@ class DeployService {
                     )
                     steps["post"] = if (postResult.success) "ok" else "fail"
                     if (!streamedPost && postResult.output.isNotBlank()) groupLog(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
+                    if (!postResult.success && key.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
+                        // 1.1.3：FAIL 策略下后置命令失败计入整体失败，通知、结果、历史和报告均不得显示完整成功
+                        groupLog(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
+                        val duration = System.currentTimeMillis() - startTime
+                        val error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
+                        val reportGroup = ReportBuilder.buildReportGroup(
+                            server = server,
+                            sourceBaseDir = key.sourceBaseDir,
+                            remoteBaseDir = key.remoteBaseDir,
+                            localPaths = groupItems.map { it.localPath },
+                            relativePaths = groupItems.map { it.relativePath },
+                            success = false,
+                            duration = duration,
+                            totalSize = syncResult.totalSize,
+                            output = syncResult.output,
+                            transferredFileList = syncResult.transferredFileList,
+                            backupPath = backupPath
+                        )
+                        val result = DeployResult(
+                            false,
+                            taskId = taskId,
+                            backupPath = backupPath,
+                            transferredFiles = syncResult.transferredFiles,
+                            totalSize = syncResult.totalSize,
+                            duration = duration,
+                            error = error,
+                            reportGroup = reportGroup
+                        )
+                        results.add(result)
+                        saveGroupHistory(key, groupItems, syncResult, duration, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
+                        return@forEach
+                    }
                     if (!postResult.success) groupLog(DeployXBundle.message("deploy.log.postCommandExecuteFailed", postResult.exitCode, postResult.error))
                     else groupLog(DeployXBundle.message("deploy.log.postCommandSuccess"))
                 }
@@ -798,6 +882,19 @@ class DeployService {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.preOutput", preResult.output.trim()))
                 }
                 if (!preResult.success) {
+                    // 1.1.3：FAIL 策略下前置命令失败即终止部署，备份和上传均不得执行
+                    if (request.preCommandFailurePolicy == CommandFailurePolicy.FAIL) {
+                        logCallback?.invoke(DeployXBundle.message("deploy.log.preCommandAborted", preResult.exitCode, preResult.error))
+                        val error = DeployXBundle.message("deploy.error.preCommandAborted", preResult.exitCode, preResult.error)
+                        saveHistory(request, SyncResult(false, error = error), startTime, HistoryRecord.OperationStatus.FAILED, null, steps)
+                        return DeployResult(
+                            success = false,
+                            taskId = taskId,
+                            error = error,
+                            logs = listOf(DeployXBundle.message("deploy.log.preCommandAborted", preResult.exitCode, preResult.error)),
+                            duration = System.currentTimeMillis() - startTime
+                        )
+                    }
                     logCallback?.invoke(DeployXBundle.message("deploy.log.preCommandFailedExit", preResult.exitCode, preResult.error))
                 } else {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.preCommandSuccess"))
@@ -942,6 +1039,36 @@ class DeployService {
                 steps["post"] = if (postResult.success) "ok" else "fail"
                 if (!streamedPost && postResult.output.isNotBlank()) {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.postOutput", postResult.output.trim()))
+                }
+                if (!postResult.success && request.postCommandFailurePolicy == CommandFailurePolicy.FAIL) {
+                    // 1.1.3：FAIL 策略下后置命令失败计入整体失败，通知、结果、历史和报告均不得显示完整成功
+                    logCallback?.invoke(DeployXBundle.message("deploy.log.postCommandFailedOverall", postResult.exitCode, postResult.error))
+                    val duration = System.currentTimeMillis() - startTime
+                    val error = DeployXBundle.message("deploy.error.postCommandFailed", postResult.exitCode, postResult.error)
+                    saveHistory(request, syncResult, startTime, HistoryRecord.OperationStatus.FAILED, backupPath, steps)
+                    val reportGroup = ReportBuilder.buildReportGroup(
+                        server = server,
+                        sourceBaseDir = request.localPath,
+                        remoteBaseDir = request.remotePath,
+                        localPaths = listOf(request.localPath),
+                        relativePaths = SingleDeployPaths.relativePaths(request.localPath, syncContents),
+                        success = false,
+                        duration = duration,
+                        totalSize = syncResult.totalSize,
+                        output = syncResult.output,
+                        transferredFileList = syncResult.transferredFileList,
+                        backupPath = backupPath
+                    )
+                    return DeployResult(
+                        success = false,
+                        taskId = taskId,
+                        backupPath = backupPath,
+                        transferredFiles = syncResult.transferredFiles,
+                        totalSize = syncResult.totalSize,
+                        duration = duration,
+                        error = error,
+                        reportGroup = reportGroup
+                    )
                 }
                 if (!postResult.success) {
                     logCallback?.invoke(DeployXBundle.message("deploy.log.postCommandFailedExit", postResult.exitCode, postResult.error))
