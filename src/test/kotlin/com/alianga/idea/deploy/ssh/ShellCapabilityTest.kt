@@ -60,8 +60,10 @@ class ShellCapabilityTest {
         val json = gson.toJson(server)
         assertTrue(json.contains("\"proxy_jump\":\"jump@10.0.0.9:2222\""))
         assertEquals("jump@10.0.0.9:2222", gson.fromJson(json, ServerConfig::class.java).proxyJump)
-        // 旧 JSON 缺字段 → 空串（NullSafeModels 保持构造默认值）
-        val nullSafe = com.alianga.idea.deploy.model.NullSafeModels.builder().create()
-        assertEquals("", nullSafe.fromJson("""{"id":"x"}""", ServerConfig::class.java).proxyJump)
+        // 旧 JSON 缺字段 → 空串（生产路径：NullSafeModels + ServerConfigDeserializer，均做缺失兜底）
+        val prodGson = com.alianga.idea.deploy.model.NullSafeModels.builder()
+            .registerTypeAdapter(ServerConfig::class.java, com.alianga.idea.deploy.model.ServerConfigDeserializer)
+            .create()
+        assertEquals("", prodGson.fromJson("""{"id":"x"}""", ServerConfig::class.java).proxyJump)
     }
 }

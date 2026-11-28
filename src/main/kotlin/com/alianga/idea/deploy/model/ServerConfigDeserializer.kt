@@ -47,6 +47,11 @@ object ServerConfigDeserializer : JsonDeserializer<ServerConfig> {
             ServerConfig.ServerType.entries.firstOrNull { it.value == value } ?: ServerConfig.ServerType.SSH
         }
 
+        val hostKeyMode = str("host_key_check_mode", "accept_new").let { value ->
+            ServerConfig.HostKeyCheckMode.entries.firstOrNull { it.value == value }
+                ?: ServerConfig.HostKeyCheckMode.ACCEPT_NEW
+        }
+
         return ServerConfig(
             id = str("id"),
             name = str("name"),
@@ -57,6 +62,9 @@ object ServerConfigDeserializer : JsonDeserializer<ServerConfig> {
             password = str("password"),
             keyFile = str("key_file"),
             isDefault = bool("is_default", false),
+            hostKeyCheckMode = hostKeyMode,
+            hostFingerprint = str("host_fingerprint"),
+            proxyJump = str("proxy_jump"),
             group = str("group"),
             tags = tags,
             type = serverType
