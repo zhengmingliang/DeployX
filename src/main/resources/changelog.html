@@ -1,5 +1,26 @@
 <!--LANG:EN-->
 <h2> Changelog</h2>
+<h3>v1.1.3 - Result Trust &amp; Deployment Loop</h3>
+<ul>
+    <li><b>✅ Pre/post command failures now stop the deploy:</b> new failure policy (FAIL by default / opt-in warn-only). On FAIL, a failing pre-command aborts before backup/upload and a failing post-command marks the whole deploy failed - no more "success" while the service never started</li>
+    <li><b>✅ PARTIAL_SUCCESS terminal state:</b> files applied but unzip/post failed is now a distinct audited state (◐), grouped under "failed" filters; every deploy/upload/pull group produces exactly one terminal history record, including cancellations and exceptions</li>
+    <li><b>✅ Backup pre-checks fail closed:</b> existence probes distinguish NOT_FOUND from CHECK_FAILED - connection drops/timeouts no longer skip the backup as "first deploy"; mkdir -p results are verified</li>
+    <li><b>✅ SFTP per-file failures aggregated:</b> any failed file fails the whole transfer with path+reason (previously WARN-only then "success"); batch workers collect futures so exceptions never disappear</li>
+    <li><b>✅ RSYNC_ONLY is strict:</b> when rsync is unavailable the transfer fails with a fix hint instead of silently falling back to SFTP</li>
+    <li><b>✅ Error-kind retry:</b> eight error classes (structured exit codes first, bilingual text fallback); only network/timeout kinds retry, with exponential backoff + jitter that reacts to cancellation every 100 ms</li>
+    <li><b>🛡 Atomic config writes:</b> all JSON configs are fsync + atomic rename with a .bak kept; corrupted files become write-protected (auto-saves refused) with an IDE notification to restore from backup</li>
+    <li><b>🛡 Credential persistence feedback:</b> saving a server now reports whether passwords actually persisted (keychain unavailable/memory-only is surfaced explicitly)</li>
+    <li><b>🛡 rsync download enforced checksums:</b> pinned v0.1.3 URL + official SHA-256; unverified sources are never installed; zip-slip guard hardened; staged install keeps the old usable version on failure</li>
+    <li><b>🛡 SSH host fingerprint trust chain:</b> ACCEPT_NEW (default) / STRICT / NO modes, per-server pinned SHA-256 fingerprints, persistent trust store, known_hosts import - enforced for both JSch and rsync, with MITM warnings on change</li>
+    <li><b>🔍 Preflight service:</b> read-only checks (paths/permissions/disk/tools/archive/exclude rules/same-target locks/transfer mode) run before any write; blocking errors abort with zero server changes</li>
+    <li><b>🔍 Deploy plan preview:</b> the deploy button gains a "preview" action showing the exact steps, backup source→destination, extract command, pre/post commands and file manifest - strictly zero-write</li>
+    <li><b>🔍 Auto-compensation:</b> on unzip/post failure or cancel-after-upload, the server is restored from this deploy's backup (opt-in setting), with the outcome recorded in the deploy's history</li>
+    <li><b>🔍 Release ID &amp; plan snapshot:</b> every deploy persists its mapping/commands/paths and a SHA-256 file manifest, so later mapping edits never hide what was actually deployed</li>
+    <li><b>📊 Three-level progress view:</b> task → server → stage events with live byte counts; failures/cancellations never show 100%; plus task-bound reports and structured failure cards (cause → suggested fix → view log)</li>
+    <li><b>📊 Run-event JSONL log</b> (rotated, 50 MB hard cap), local reliability stats (success rate / stage durations / error-code Top-N) and a <b>one-click redacted diagnostic bundle</b> in settings</li>
+    <li><b>⚡ Performance:</b> unified rsync reader thread (cancellation works even when the process is silent), chunked cancellable SFTP transfers, stat-first remote editor reads, 80 ms log/progress batching, debounced history persistence, thread-safe date formatting</li>
+    <li><b>🧩 Platform:</b> deployment state machine, environment profiles (inheritance/overrides/production gate), remote shell fallback (no-bash hosts use sh -c), key passphrase &amp; ProxyJump support, versioned config schema with UUID record ids</li>
+</ul>
 <h3>v1.1.1 - Security Hardening &amp; Stability</h3>
 <ul>
     <li><b>🔐 Password storage unified on PasswordSafe:</b> the weakly-encrypted local backup file <code>~/.deploy-x/.passwords.dat</code> (AES/ECB with a predictable key, world-readable) has been removed. Passwords live exclusively in the IntelliJ PasswordSafe credential store; on startup, entries from an existing legacy file are migrated one-way into PasswordSafe and the file is then deleted</li>
@@ -216,6 +237,27 @@
 
 <!--LANG:ZH-->
 <h2> 更新日志</h2>
+<h3>v1.1.3 - 结果可信与部署闭环</h3>
+<ul>
+    <li><b>✅ 前后置命令失败不再假成功：</b>新增失败策略（默认 FAIL / 可选仅警告）。FAIL 下前置命令失败立即中止部署（备份/上传不再执行）、后置命令失败计入整体失败</li>
+    <li><b>✅ 新增部分成功终态：</b>文件已生效但解压/后置失败记为 PARTIAL_SUCCESS（◐，归入"失败"过滤）；每组恰好一条终态历史，取消与异常也不例外</li>
+    <li><b>✅ 备份预检 fail-closed：</b>存在性探测区分"不存在"与"检查失败"——连接中断/超时不再被当成首次部署跳过备份；mkdir -p 结果强制校验</li>
+    <li><b>✅ SFTP 失败聚合：</b>单文件失败按路径+原因聚合，任一失败整体失败（不再 WARN 后假成功）；批量 worker 改 Future.get 收集终态</li>
+    <li><b>✅ RSYNC_ONLY 严格契约：</b>rsync 不可用时硬失败并给出修复动作，不再静默降级 SFTP</li>
+    <li><b>✅ 错误码重试：</b>八类错误分类（结构化信号优先，中英文文本兜底）；仅网络类可重试，指数退避+抖动并逐 100ms 响应取消</li>
+    <li><b>🛡 配置原子写：</b>全部 JSON fsync + 原子重命名并保留 .bak；损坏文件进入写保护（拒绝自动覆盖）+ IDE 通知一键从备份恢复</li>
+    <li><b>🛡 凭据持久化反馈：</b>保存服务器时如实报告密码是否真正写入凭据库（不可用/仅内存会显式提示）</li>
+    <li><b>🛡 rsync 下载强制校验：</b>固定 v0.1.3 地址 + 官方 SHA-256；无哈希源拒绝安装；zip-slip 防护升级；先校验暂存再替换旧安装</li>
+    <li><b>🛡 SSH 主机指纹信任链：</b>ACCEPT_NEW（默认）/ STRICT / NO 三模式 + 服务器固定 SHA-256 指纹 + 持久信任库 + known_hosts 导入；JSch 与 rsync 同策略，指纹变化给出 MITM 警告</li>
+    <li><b>🔍 统一预检服务：</b>写操作前只读检查（路径/权限/磁盘/工具/归档/排除规则/同目标锁/传输模式）；阻断错误直接终态化，服务器零改动</li>
+    <li><b>🔍 部署预演：</b>部署按钮新增预演动作——展示步骤链、备份源→目的地、解压命令、前后置命令与文件清单，严格零写操作</li>
+    <li><b>🔍 自动补偿：</b>解压/后置失败或上传后取消时（可选配置）立即用本次部署备份恢复服务器，结果写入部署历史</li>
+    <li><b>🔍 发布标识与计划快照：</b>每次部署固化映射/命令/路径与文件清单 SHA-256，映射后来被改也能审计当时配置</li>
+    <li><b>📊 三级进度视图：</b>任务→服务器→阶段事件，上传实时字节；失败/取消不显示 100%；报告绑定任务 ID，失败通知附「原因→建议修复」</li>
+    <li><b>📊 运行事件 JSONL 日志</b>（轮转 50MB 硬上限）、本地可靠性统计、设置页<b>一键导出脱敏诊断包</b></li>
+    <li><b>⚡ 性能：</b>rsync 统一读循环（进程无输出时取消依然生效）、SFTP 分块可取消传输、远程编辑器先 stat 再限流、日志/进度 80ms 合并刷新、历史防抖落盘、线程安全日期格式化</li>
+    <li><b>🧩 平台：</b>部署状态机、环境配置模型（继承/覆盖/生产确认）、无 bash 远端回退 sh -c、加密私钥 passphrase 与 ProxyJump 支持、配置版本化包装 + UUID 记录 ID</li>
+</ul>
 <h3>v1.1.1 - 安全加固与稳定性专项</h3>
 <ul>
     <li><b>🔐 密码存储收拢至 PasswordSafe：</b>移除弱加密本地备份文件 <code>~/.deploy-x/.passwords.dat</code>（AES/ECB + 可预测密钥 + 0644 权限）。密码统一由 IntelliJ 官方凭据库管理；启动时自动把旧文件中的密码单向迁移后立即删除</li>
