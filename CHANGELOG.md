@@ -2,7 +2,7 @@
 
 ## [1.1.3] - 2026-11-29
 
-> 结果可信与部署闭环专项：按 `docs/1.1.3-预计增强.md` 实施第一阶段/第二阶段能力——失败/取消绝不假成功、配置与凭据不静默丢失、预检前移失败、主机指纹信任链、统一终态历史与三级进度、计划快照与预演、一键诊断包。测试 283 个全绿，Plugin Verifier 2024.1/2024.2/2024.3/2026.x 验证通过。
+> 结果可信与部署闭环专项：按 `docs/1.1.3-预计增强.md` 实施第一阶段/第二阶段能力——失败/取消绝不假成功、配置与凭据不静默丢失、预检前移失败、主机指纹信任链、统一终态历史与三级进度、计划快照与预演、一键诊断包。测试 291 个全绿，Plugin Verifier 2024.1/2024.2/2024.3/2026.x 验证通过。
 
 ### ✅ 结果可信（错误绝不显示成功）
 - **前后置命令失败语义**（2.1）：新增 `CommandFailurePolicy`（默认 FAIL/可选 WARN）。FAIL 下前置命令失败**立即中止部署**（备份/上传不再执行）、后置命令失败计入整体失败；旧 JSON 缺省自动 FAIL，未知值不放宽
@@ -14,7 +14,8 @@
 
 ### 🛡 数据与凭据安全
 - **配置原子写**（6.1）：六类 JSON 全部 fsync+原子 rename，替换前保留 `.bak`；损坏文件进入**写保护**（自动保存拒绝覆盖）+ IDE 通知一键从备份恢复；新增结构化 `LoadResult`
-- **凭据持久化反馈**（6.2）：`savePassword` 返回结构化结果（PERSISTED/MEMORY_ONLY/FAILED）；保存服务器时未持久化的凭据弹通知——"保存成功"不再等于"已持久化"；passwordCache 改 ConcurrentHashMap
+- **凭据持久化反馈与失败保护**（6.2）：`savePassword` 返回结构化结果（PERSISTED/MEMORY_ONLY/FAILED）；任一密码不可用/仅内存/写入失败时拒绝写入清密码后的 JSON，保留原配置供重试；新增、编辑、复制与导入不再假成功，服务器列表失败回滚；passwordCache 改 ConcurrentHashMap
+- **服务器密码跨重启持久化修复**：每台服务器使用独立 PasswordSafe `serviceName`，修复 KeePass/系统钥匙链中多台服务器共用服务名导致后保存密码覆盖先保存密码的问题；旧共用键按服务器 ID 兼容读取并在后续保存迁移，旧 `.passwords.dat` 同步使用独立新键
 - **rsync 下载强制校验**（8.3）：GitHub 源固定 v0.1.3 + 官方 SHA-256（实测核对）；无哈希源拒绝安装；zip-slip 防护升级目录边界判断；先校验暂存再替换旧安装
 - **SSH 主机指纹信任链**（6.6）：ACCEPT_NEW（默认，首次记录变化阻断）/ STRICT / NO 三模式 + 服务器固定 SHA-256 指纹 + `~/.deploy-x/ssh_known_hosts.json` 信任库 + known_hosts 导入；JSch 与 rsync 同策略；指纹变化给出 MITM 警告
 
@@ -45,6 +46,7 @@
 - **结构拆分**（9.2）：DeployHistoryWriter 从 DeployService 拆出（历史写入单一路径）；4 份 rsync 读循环归一 runRsyncProcess
 
 ### 🐛 其他修复
+- 新增/编辑服务器对话框缩短主机指纹与 SSH 跳板等长标签，格式说明改为输入框占位文字和悬浮提示，并加宽表单，避免输入区域被标签挤窄
 - 终端会话创建失败真实反馈并释放 SSH 连接；初始 cd 直接写 shell channel（删除 sleep(600)）（8.2）
 - resize 反射死代码移除（resize 由 SshTtyConnector.resize 真实实现）
 - 回滚清单命令按格式分流（tar.bz2/xz/tar 此前必然列表失败）；回滚后置失败 PARTIAL_SUCCESS（2.4）

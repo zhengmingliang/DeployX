@@ -117,6 +117,12 @@ class ServerEditDialog(
             }
         }
 
+        // 长格式说明放在输入框提示中，避免标签挤占表单宽度。
+        hostFingerprintField.toolTipText = DeployXBundle.message("dialog.server.field.hostFingerprint.tooltip")
+        hostFingerprintField.emptyText.text = DeployXBundle.message("dialog.server.field.hostFingerprint.placeholder")
+        proxyJumpField.toolTipText = DeployXBundle.message("dialog.server.field.proxyJump.tooltip")
+        proxyJumpField.emptyText.text = DeployXBundle.message("dialog.server.field.proxyJump.placeholder")
+
         // 构建 SSH 专属字段卡片
         sshFieldsPanel = FormBuilder.createFormBuilder()
             .addLabeledComponent(DeployXBundle.message("dialog.server.label.host"), hostField)
@@ -206,7 +212,7 @@ class ServerEditDialog(
             .addLabeledComponent(DeployXBundle.message("dialog.server.label.tags"), tagsField)
             .panel
 
-        panel.preferredSize = JBUI.size(460, 420)
+        panel.preferredSize = JBUI.size(560, 420)
         return panel
     }
 

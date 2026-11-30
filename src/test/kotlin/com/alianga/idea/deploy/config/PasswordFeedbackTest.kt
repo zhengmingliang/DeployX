@@ -1,6 +1,8 @@
 package com.alianga.idea.deploy.config
 
 import com.alianga.idea.deploy.model.ServerConfig
+import com.google.gson.Gson
+import com.intellij.credentialStore.CredentialAttributes
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -40,12 +42,16 @@ class PasswordFeedbackTest {
     @Test
     fun saveServersSurfacesCredentialWarningForUi() {
         val cm = ConfigManager(configDir)
+        val existing = ServerConfig(id = "srv-old", name = "Existing", host = "10.0.0.4", user = "deploy")
+        assertTrue(cm.saveServers(listOf(existing)))
+        val serversFile = File(configDir, "servers.json")
+        val originalContent = serversFile.readText()
+
         val server = ServerConfig(id = "srv-1", name = "Prod Web", host = "10.0.0.5", user = "deploy", password = "secret")
         val jsonOk = cm.saveServers(listOf(server))
-        // 服务器结构本身已保存（原子写）
-        assertTrue(jsonOk)
-        val fileContent = File(configDir, "servers.json").readText()
-        assertFalse(fileContent.contains("secret"), "JSON 不得写入明文密码")
+        // 密码未持久化时整次保存失败，不能用清密码后的 JSON 覆盖最后一份配置。
+        assertFalse(jsonOk)
+        assertEquals(originalContent, serversFile.readText())
 
         // 显式反馈：凭据未持久化警告包含服务器名，consume 后清空
         val warning = cm.consumeCredentialWarning()
@@ -53,9 +59,118 @@ class PasswordFeedbackTest {
         assertTrue(warning!!.contains("Prod Web"), warning)
         assertNull(cm.consumeCredentialWarning())
 
-        // 无密码的服务器不应产生警告
-        cm.saveServers(listOf(ServerConfig(id = "srv-2", name = "NoPwd", host = "10.0.0.6", user = "deploy")))
+        // 无密码的服务器不依赖凭据库，仍可正常保存。
+        assertTrue(cm.saveServers(listOf(ServerConfig(id = "srv-2", name = "NoPwd", host = "10.0.0.6", user = "deploy"))))
         assertNull(cm.consumeCredentialWarning())
+    }
+
+    @Test
+    fun persistedPasswordSurvivesConfigManagerRestart() {
+        val store = FakeCredentialStore()
+        val server = ServerConfig(id = "srv-restart", name = "Restart", host = "10.0.0.7", user = "deploy", password = "secret")
+
+        assertTrue(ConfigManager(configDir) { store }.saveServers(listOf(server)))
+        val fileContent = File(configDir, "servers.json").readText()
+        assertFalse(fileContent.contains("secret"), "JSON 不得写入明文密码")
+
+        // 新实例没有 passwordCache，等价于关闭并重新打开 IDE。
+        val reloaded = ConfigManager(configDir) { store }.loadServers().single()
+        assertEquals("secret", reloaded.password)
+    }
+
+    @Test
+    fun multipleServerPasswordsSurviveRestartWithIndependentServiceNames() {
+        val store = FakeCredentialStore()
+        val servers = (1..3).map { index ->
+            ServerConfig(
+                id = "srv-multi-$index",
+                name = "Multi $index",
+                host = "10.0.1.$index",
+                user = "deploy",
+                password = "secret-$index"
+            )
+        }
+
+        assertTrue(ConfigManager(configDir) { store }.saveServers(servers))
+        val reloaded = ConfigManager(configDir) { store }.loadServers()
+        assertEquals(servers.map { it.password }, reloaded.map { it.password })
+    }
+
+    @Test
+    fun memoryOnlyAndWriteFailureKeepPreviousConfig() {
+        val scenarios = listOf(
+            FakeCredentialStore(isMemoryOnly = true),
+            FakeCredentialStore(failingServerIds = setOf("srv-new"))
+        )
+        scenarios.forEachIndexed { index, store ->
+            val dir = File(configDir, "scenario-$index").apply { mkdirs() }
+            val cm = ConfigManager(dir) { store }
+            val existing = ServerConfig(id = "srv-old", name = "Existing", host = "10.0.0.4", user = "deploy")
+            assertTrue(cm.saveServers(listOf(existing)))
+            val serversFile = File(dir, "servers.json")
+            val originalContent = serversFile.readText()
+            val updated = ServerConfig(id = "srv-new", name = "New", host = "10.0.0.8", user = "deploy", password = "secret")
+
+            assertFalse(cm.saveServers(listOf(updated)))
+            assertEquals(originalContent, serversFile.readText())
+            assertTrue(cm.consumeCredentialWarning()!!.contains("New"))
+        }
+    }
+
+    @Test
+    fun plaintextMigrationKeepsOriginalUntilPersistentSaveAndRetries() {
+        val server = ServerConfig(id = "srv-legacy", name = "Legacy", host = "10.0.0.9", user = "deploy", password = "legacy-secret")
+        val serversFile = File(configDir, "servers.json")
+        val originalContent = SchemaVersions.wrap(Gson().toJson(listOf(server)))
+        serversFile.writeText(originalContent)
+
+        val unavailable = ConfigManager(configDir)
+        assertEquals("legacy-secret", unavailable.loadServers().single().password)
+        assertEquals(originalContent, serversFile.readText(), "迁移失败不得清除最后的明文副本")
+        assertEquals("legacy-secret", ConfigManager(configDir).loadServers().single().password)
+
+        val store = FakeCredentialStore()
+        assertEquals("legacy-secret", ConfigManager(configDir) { store }.loadServers().single().password)
+        assertFalse(serversFile.readText().contains("legacy-secret"), "持久化成功后应清洗 JSON 明文")
+        assertEquals("legacy-secret", ConfigManager(configDir) { store }.loadServers().single().password)
+    }
+
+    @Test
+    fun legacySharedServiceNameOnlyRestoresMatchingServerAndMigratesOnSave() {
+        val store = FakeCredentialStore()
+        val servers = listOf(
+            ServerConfig(id = "srv-a", name = "A", host = "10.0.2.1", user = "deploy"),
+            ServerConfig(id = "srv-b", name = "B", host = "10.0.2.2", user = "deploy")
+        )
+        assertTrue(ConfigManager(configDir) { store }.saveServers(servers))
+        val legacyAttributes = CredentialAttributes("DeployX.Server.password", "srv-b")
+        store.setPassword(legacyAttributes, "legacy-b")
+
+        val loaded = ConfigManager(configDir) { store }.loadServers()
+        assertEquals("", loaded.single { it.id == "srv-a" }.password, "不能把其他 ID 的旧密码分配过来")
+        assertEquals("legacy-b", loaded.single { it.id == "srv-b" }.password)
+
+        assertTrue(ConfigManager(configDir) { store }.saveServers(loaded))
+        store.setPassword(legacyAttributes, null)
+        val restarted = ConfigManager(configDir) { store }.loadServers()
+        assertEquals("legacy-b", restarted.single { it.id == "srv-b" }.password, "保存后应由独立新键提供密码")
+    }
+
+    @Test
+    fun partialCredentialFailureDoesNotSanitizeAnyServerConfig() {
+        val store = FakeCredentialStore(failingServerIds = setOf("srv-bad"))
+        val cm = ConfigManager(configDir) { store }
+        assertTrue(cm.saveServers(emptyList()))
+        val serversFile = File(configDir, "servers.json")
+        val originalContent = serversFile.readText()
+        val servers = listOf(
+            ServerConfig(id = "srv-good", name = "Good", host = "10.0.0.10", user = "deploy", password = "good-secret"),
+            ServerConfig(id = "srv-bad", name = "Bad", host = "10.0.0.11", user = "deploy", password = "bad-secret")
+        )
+
+        assertFalse(cm.saveServers(servers))
+        assertEquals(originalContent, serversFile.readText())
+        assertTrue(cm.consumeCredentialWarning()!!.contains("Bad"))
     }
 
     @Test
@@ -76,5 +191,36 @@ class PasswordFeedbackTest {
         val cm = ConfigManager(configDir)
         val result = cm.savePassword("srv-detail", "pw")
         assertTrue(!result.detail.isNullOrBlank(), "MEMORY_ONLY 需要携带原因说明供 UI 展示")
+    }
+
+    private data class StoredCredential(val userName: String?, val password: String)
+
+    /** 模拟 KeePass：每个 serviceName 只有一项，读取时 userName 必须匹配。 */
+    private class FakeCredentialStore(
+        override var isMemoryOnly: Boolean = false,
+        private val failingServerIds: Set<String> = emptySet()
+    ) : ConfigManager.CredentialStore {
+        private val credentials = mutableMapOf<String, StoredCredential>()
+
+        override fun getPassword(attributes: CredentialAttributes): String? {
+            val credential = credentials[attributes.serviceName] ?: return null
+            return credential.password.takeIf {
+                attributes.userName == null || attributes.userName == credential.userName
+            }
+        }
+
+        override fun setPassword(attributes: CredentialAttributes, password: String?) {
+            if (attributes.userName in failingServerIds) {
+                throw IllegalStateException("simulated credential write failure")
+            }
+            if (password == null) {
+                val credential = credentials[attributes.serviceName]
+                if (attributes.userName == null || attributes.userName == credential?.userName) {
+                    credentials.remove(attributes.serviceName)
+                }
+            } else {
+                credentials[attributes.serviceName] = StoredCredential(attributes.userName, password)
+            }
+        }
     }
 }

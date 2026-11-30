@@ -1,6 +1,7 @@
 package com.alianga.idea.deploy.ui.settings
 
 import com.alianga.idea.deploy.DeployXBundle
+import com.alianga.idea.deploy.config.ConfigManager
 import com.alianga.idea.deploy.model.ServerConfig
 import com.alianga.idea.deploy.service.ServerManager
 import com.alianga.idea.deploy.ssh.SshConnection
@@ -107,7 +108,7 @@ class ServerSettingsPanel : JPanel(BorderLayout()) {
     private fun addServer() {
         val dialog = ServerEditDialog(null)
         if (dialog.showAndGet()) {
-            serverManager.addServer(dialog.getServerConfig())
+            if (!serverManager.addServer(dialog.getServerConfig())) showSaveFailed()
             refreshTable()
         }
     }
@@ -119,7 +120,7 @@ class ServerSettingsPanel : JPanel(BorderLayout()) {
         val server = tableModel.getServerAt(selectedRow) ?: return
         val dialog = ServerEditDialog(server)
         if (dialog.showAndGet()) {
-            serverManager.updateServer(server.id, dialog.getServerConfig())
+            if (!serverManager.updateServer(server.id, dialog.getServerConfig())) showSaveFailed()
             refreshTable()
         }
     }
@@ -131,9 +132,15 @@ class ServerSettingsPanel : JPanel(BorderLayout()) {
         val server = tableModel.getServerAt(selectedRow) ?: return
         val dialog = ServerEditDialog(server, isCopyMode = true)
         if (dialog.showAndGet()) {
-            serverManager.addServer(dialog.getServerConfig())
+            if (!serverManager.addServer(dialog.getServerConfig())) showSaveFailed()
             refreshTable()
         }
+    }
+
+    private fun showSaveFailed() {
+        val detail = ConfigManager.getInstance().consumeCredentialWarning()
+            ?: DeployXBundle.message("settings.server.saveFailed")
+        Messages.showErrorDialog(detail, DeployXBundle.message("settings.server.saveFailed.title"))
     }
 
     private fun removeServer() {

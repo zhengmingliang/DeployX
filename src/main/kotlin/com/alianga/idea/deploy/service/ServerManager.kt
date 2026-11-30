@@ -19,7 +19,9 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 使侧边栏下拉列表实时刷新，无需手动点刷新或重启 IDE。
  */
 @Service
-class ServerManager {
+class ServerManager internal constructor(private val configManager: ConfigManager) {
+
+    constructor() : this(ConfigManager.getInstance())
 
     companion object {
         private val LOG = Logger.getInstance(ServerManager::class.java)
@@ -60,7 +62,7 @@ class ServerManager {
      */
     private fun loadFromConfig() {
         servers.clear()
-        servers.addAll(ConfigManager.getInstance().loadServers())
+        servers.addAll(configManager.loadServers())
         LOG.info("Loaded ${servers.size} servers from config")
     }
 
@@ -96,24 +98,35 @@ class ServerManager {
     /**
      * 添加服务器
      */
-    fun addServer(config: ServerConfig) {
+    fun addServer(config: ServerConfig): Boolean {
         servers.add(config)
-        saveToConfig()
+        if (!saveToConfig()) {
+            servers.remove(config)
+            LOG.warn("Add server rolled back because the config could not be saved: ${config.id}")
+            return false
+        }
         LOG.info("Added server: ${config.id} (${config.name})")
         notifyChanged()
+        return true
     }
 
     /**
      * 更新服务器
      */
-    fun updateServer(id: String, config: ServerConfig) {
+    fun updateServer(id: String, config: ServerConfig): Boolean {
         val index = servers.indexOfFirst { it.id == id }
-        if (index >= 0) {
-            servers[index] = config
-            saveToConfig()
-            LOG.info("Updated server: $id")
-            notifyChanged()
+        if (index < 0) return false
+
+        val previous = servers[index]
+        servers[index] = config
+        if (!saveToConfig()) {
+            servers[index] = previous
+            LOG.warn("Update server rolled back because the config could not be saved: $id")
+            return false
         }
+        LOG.info("Updated server: $id")
+        notifyChanged()
+        return true
     }
 
     /**
@@ -126,7 +139,7 @@ class ServerManager {
             servers.removeAll(toRemove)
             saveToConfig()
             // 同步清理 PasswordSafe 中的密码凭据
-            ConfigManager.getInstance().removePassword(id)
+            configManager.removePassword(id)
             notifyChanged()
         }
         LOG.info("Deleted server: $id")
@@ -143,7 +156,5 @@ class ServerManager {
     /**
      * 保存到配置文件
      */
-    private fun saveToConfig() {
-        ConfigManager.getInstance().saveServers(servers)
-    }
+    private fun saveToConfig(): Boolean = configManager.saveServers(servers)
 }

@@ -1,5 +1,6 @@
 package com.alianga.idea.deploy.util
 
+import com.alianga.idea.deploy.DeployXBundle
 import com.alianga.idea.deploy.config.ConfigManager
 import com.alianga.idea.deploy.model.MappingConfig
 import com.alianga.idea.deploy.model.ScriptConfig
@@ -274,15 +275,19 @@ object ConfigExporter {
             server
         }
 
-        // 保存服务器（含密码）。saveServers 会自动：
-        // 1. 将密码保存到 PasswordSafe + .passwords.dat
-        // 2. 写入 servers.json 时清空 password 字段
+        // 保存服务器（含密码）：密码进入 PasswordSafe，JSON 仅在全部凭据持久化后清洗。
         val serverManager = ServerManager.getInstance()
         serversToSave.forEach { server ->
-            if (serverManager.getServer(server.id) != null) {
+            val saved = if (serverManager.getServer(server.id) != null) {
                 serverManager.updateServer(server.id, server)
             } else {
                 serverManager.addServer(server)
+            }
+            if (!saved) {
+                val detail = ConfigManager.getInstance().consumeCredentialWarning()
+                throw IllegalStateException(
+                    detail ?: DeployXBundle.message("settings.config.import.serverSaveFailed", server.id)
+                )
             }
         }
 

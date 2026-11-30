@@ -12,6 +12,7 @@ import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
 import com.intellij.credentialStore.CredentialAttributes
+import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
@@ -42,9 +43,19 @@ import javax.crypto.spec.SecretKeySpec
  * - 内存中 ServerConfig.password 始终持有真实密码，调用方无感知
  */
 @Service
-class ConfigManager internal constructor(private val configDir: File) {
+class ConfigManager internal constructor(
+    private val configDir: File,
+    private val credentialStoreProvider: (() -> CredentialStore?)? = null
+) {
 
     constructor() : this(File(System.getProperty("user.home"), ".deploy-x"))
+
+    /** PasswordSafe 的内部适配边界，便于用独立凭据库验证重启后的读取行为。 */
+    internal interface CredentialStore {
+        val isMemoryOnly: Boolean
+        fun getPassword(attributes: CredentialAttributes): String?
+        fun setPassword(attributes: CredentialAttributes, password: String?)
+    }
 
     private val serversFile = File(configDir, "servers.json")
     private val mappingsFile = File(configDir, "mappings.json")
@@ -65,8 +76,11 @@ class ConfigManager internal constructor(private val configDir: File) {
     companion object {
         private val LOG = Logger.getInstance(ConfigManager::class.java)
 
-        /** PasswordSafe 服务名，用于区分不同凭据 */
-        private const val PASSWORD_SERVICE_NAME = "DeployX.Server.password"
+        /** 每台服务器使用独立 serviceName，避免 KeePass 等后端按服务名互相覆盖。 */
+        private const val PASSWORD_SERVICE_SUBSYSTEM = "DeployX.Server"
+
+        /** 1.1.3 早期版本共用的旧服务名，仅用于兼容读取和迁移。 */
+        private const val LEGACY_PASSWORD_SERVICE_NAME = "DeployX.Server.password"
 
         /** 加密密钥派生盐（用于废弃文件的单向兼容解密迁移） */
         private val ENCRYPTION_SALT = "DeployX-Plugin-Secret-Key-2024".toByteArray()
@@ -167,26 +181,34 @@ class ConfigManager internal constructor(private val configDir: File) {
             // 即使迁移失败，也让当前 IDE 会话继续使用旧密码。
             passwordCache.putAll(backups)
 
-            val ps = passwordSafe
-            if (ps == null || ps.isMemoryOnly) {
+            val store = credentialStore
+            if (store == null || store.isMemoryOnly) {
                 LOG.warn("PasswordSafe is unavailable or memory-only; keeping legacy password backup to prevent credential loss")
                 return
             }
 
             LOG.info("Migrating ${backups.size} legacy passwords from .passwords.dat to PasswordSafe...")
-            val allSaved = backups.all { (serverId, legacyPassword) ->
+            val allSaved = backups.all { (serverId, backupPassword) ->
                 val existingPassword = try {
-                    ps.getPassword(passwordAttributes(serverId))
+                    store.getPassword(passwordAttributes(serverId))
                 } catch (e: Exception) {
                     LOG.warn("Failed to check existing PasswordSafe credential for server $serverId", e)
                     null
                 }
                 if (existingPassword != null) {
-                    // 凭据库中的新密码优先，避免残留旧备份在下次启动时覆盖用户修改。
+                    // 独立新键中的密码优先，避免残留旧备份覆盖用户修改。
                     passwordCache[serverId] = existingPassword
                     true
                 } else {
-                    savePasswordToKeychain(serverId, legacyPassword).persisted
+                    val oldKeyPassword = try {
+                        store.getPassword(legacyPasswordAttributes(serverId))
+                    } catch (e: Exception) {
+                        LOG.warn("Failed to check legacy PasswordSafe credential for server $serverId", e)
+                        null
+                    }
+                    // PasswordSafe 中按 ID 匹配的旧键比 .passwords.dat 更新，优先迁移它。
+                    if (oldKeyPassword != null) passwordCache[serverId] = oldKeyPassword
+                    savePasswordToKeychain(serverId, oldKeyPassword ?: backupPassword).persisted
                 }
             }
             if (!allSaved) {
@@ -241,7 +263,11 @@ class ConfigManager internal constructor(private val configDir: File) {
      * @param serverId 服务器 ID，作为凭据的唯一标识
      */
     private fun passwordAttributes(serverId: String): CredentialAttributes =
-        CredentialAttributes(PASSWORD_SERVICE_NAME, serverId)
+        CredentialAttributes(generateServiceName(PASSWORD_SERVICE_SUBSYSTEM, serverId), serverId)
+
+    /** 旧键只能在 serverId 匹配时读取；同一旧服务名中其余 ID 的密码已被覆盖，不能猜测恢复。 */
+    private fun legacyPasswordAttributes(serverId: String): CredentialAttributes =
+        CredentialAttributes(LEGACY_PASSWORD_SERVICE_NAME, serverId)
 
     /**
      * 获取 PasswordSafe 实例（通过 Application Service）
@@ -249,11 +275,24 @@ class ConfigManager internal constructor(private val configDir: File) {
     private val passwordSafe: PasswordSafe?
         get() = runCatching { ApplicationManager.getApplication()?.getService(PasswordSafe::class.java) }.getOrNull()
 
+    private val credentialStore: CredentialStore?
+        get() {
+            credentialStoreProvider?.let { return it() }
+            val ps = passwordSafe ?: return null
+            return object : CredentialStore {
+                override val isMemoryOnly: Boolean get() = ps.isMemoryOnly
+                override fun getPassword(attributes: CredentialAttributes): String? = ps.getPassword(attributes)
+                override fun setPassword(attributes: CredentialAttributes, password: String?) =
+                    ps.setPassword(attributes, password)
+            }
+        }
+
     /**
      * 从 PasswordSafe 加载服务器密码
      * 策略：
      * 1. 优先从内存缓存加载
-     * 2. 然后从系统凭据库 (PasswordSafe) 加载
+     * 2. 按独立 serviceName 从系统凭据库加载
+     * 3. 新键不存在时，按 serverId 兼容读取旧版共用服务名条目
      */
     fun loadPassword(serverId: String): String? {
         // 1. 优先从内存缓存加载
@@ -265,9 +304,15 @@ class ConfigManager internal constructor(private val configDir: File) {
         // 2. 尝试从系统密钥链加载
         var password: String? = null
         try {
-            val ps = passwordSafe
-            if (ps != null) {
-                password = ps.getPassword(passwordAttributes(serverId))
+            val store = credentialStore
+            if (store != null) {
+                password = store.getPassword(passwordAttributes(serverId))
+                if (password == null) {
+                    password = store.getPassword(legacyPasswordAttributes(serverId))
+                    if (password != null) {
+                        LOG.info("Loaded legacy PasswordSafe credential for server $serverId; it will use the independent key on next save")
+                    }
+                }
                 if (password != null) {
                     LOG.debug("Loaded password for server $serverId from PasswordSafe (system keychain)")
                 }
@@ -290,18 +335,18 @@ class ConfigManager internal constructor(private val configDir: File) {
      */
     private fun savePasswordToKeychain(serverId: String, password: String): PasswordSaveResult {
         return try {
-            val ps = passwordSafe
+            val store = credentialStore
             when {
-                ps == null -> PasswordSaveResult(
+                store == null -> PasswordSaveResult(
                     PasswordSaveState.MEMORY_ONLY,
                     DeployXBundle.message("config.password.keychainUnavailable")
                 )
-                ps.isMemoryOnly -> PasswordSaveResult(
+                store.isMemoryOnly -> PasswordSaveResult(
                     PasswordSaveState.MEMORY_ONLY,
                     DeployXBundle.message("config.password.keychainMemoryOnly")
                 )
                 else -> {
-                    ps.setPassword(passwordAttributes(serverId), password)
+                    store.setPassword(passwordAttributes(serverId), password)
                     LOG.debug("Password saved to PasswordSafe for server $serverId")
                     PasswordSaveResult(PasswordSaveState.PERSISTED)
                 }
@@ -341,9 +386,12 @@ class ConfigManager internal constructor(private val configDir: File) {
      */
     fun removePassword(serverId: String) {
         try {
-            val ps = passwordSafe
-            if (ps != null) {
-                ps.setPassword(passwordAttributes(serverId), null)
+            val store = credentialStore
+            if (store != null) {
+                listOf(passwordAttributes(serverId), legacyPasswordAttributes(serverId)).forEach { attributes ->
+                    runCatching { store.setPassword(attributes, null) }
+                        .onFailure { LOG.warn("Failed to remove PasswordSafe credential for server $serverId", it) }
+                }
             }
         } catch (e: Exception) {
             LOG.warn("Failed to remove password from PasswordSafe for server $serverId", e)
@@ -502,10 +550,13 @@ class ConfigManager internal constructor(private val configDir: File) {
             }
         }
 
-        // 如果有迁移，重新保存以清空 JSON 中的明文密码
+        // 只有凭据全部持久化后才能清洗原文；失败时保留文件供下次启动重试。
         if (needsMigration) {
-            LOG.info("Password migration completed, rewriting servers.json to remove plaintext passwords")
-            saveServers(result)
+            if (saveServers(result)) {
+                LOG.info("Password migration completed, removed plaintext passwords from servers.json")
+            } else {
+                LOG.warn("Password migration deferred; original servers.json kept unchanged to prevent credential loss")
+            }
         }
 
         return LoadResult.Success(result)
@@ -523,7 +574,7 @@ class ConfigManager internal constructor(private val configDir: File) {
      * 密码处理：
      * - 密码单独存到 PasswordSafe，不写入 JSON 明文
      * - 写入 JSON 时 password 字段置空，避免明文存储
-     * - 1.1.3 6.2：凭据持久化失败（不可用 / 仅内存 / 异常）不静默 —— 记录显式警告并弹 IDE 通知
+     * - 1.1.3 6.2：任一凭据持久化失败时记录显式警告并返回 false，不写入清密码后的 JSON
      */
     fun saveServers(servers: List<ServerConfig>, force: Boolean = false): Boolean {
         if (!ensureWritable(serversFile, force)) return false
@@ -542,8 +593,12 @@ class ConfigManager internal constructor(private val configDir: File) {
             credentialWarning = if (notPersisted.isEmpty()) null
             else DeployXBundle.message("config.password.notPersisted.notification", notPersisted.joinToString("; "))
             if (credentialWarning != null) notifyCredentialWarning()
+            if (notPersisted.isNotEmpty()) {
+                LOG.warn("Server config was not saved because one or more passwords could not be persisted")
+                return false
+            }
 
-            // 写入 JSON 时清空 password 字段（避免明文存储）
+            // 仅当全部密码都已持久化，才清空 JSON 中的 password 字段。
             val sanitized = servers.map { it.copy(password = "") }
             atomicWrite(serversFile, SchemaVersions.wrap(GSON.toJson(sanitized)))
             LOG.info("Saved ${servers.size} servers to config")
