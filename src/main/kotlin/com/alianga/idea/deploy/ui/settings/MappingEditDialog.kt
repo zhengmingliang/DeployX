@@ -205,7 +205,7 @@ class MappingEditDialog(
                     .withDescription(DeployXBundle.message("dialog.mapping.browser.selectLocal.desc"))
                 val fileChooser = com.intellij.openapi.fileChooser.FileChooserFactory.getInstance()
                     .createFileChooser(descriptor, project, remoteDirField)
-                val chosen = fileChooser.choose(null, null)
+                val chosen = fileChooser.choose(project)
                 if (chosen.isNotEmpty()) {
                     remoteDirField.text = chosen.first().path
                 }
