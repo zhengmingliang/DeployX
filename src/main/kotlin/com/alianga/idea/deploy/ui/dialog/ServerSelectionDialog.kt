@@ -15,6 +15,7 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
 import java.awt.Component
+import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
@@ -149,6 +150,7 @@ class ServerSelectionDialog(
 
     init {
         title = titleText
+        isResizable = true
         okText?.let { setOKButtonText(it) }
         // 默认勾选默认服务器（没有则第一台）
         (rows.firstOrNull { it.server.isDefault } ?: rows.firstOrNull())?.check?.isSelected = true
@@ -218,7 +220,7 @@ class ServerSelectionDialog(
         else null
 
     override fun createCenterPanel(): JComponent {
-        val root = JPanel(BorderLayout(0, JBUI.scale(6))).apply { minimumSize = JBUI.size(480, 200) }
+        val root = JPanel(BorderLayout(0, JBUI.scale(6))).apply { minimumSize = JBUI.size(560, 240) }
         val head = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             // 1.1.1：有副标题（已选择 N 个目录 · 路径）时不再重复显示旧的「已选择 N 个文件/目录，请选择…」
@@ -236,7 +238,11 @@ class ServerSelectionDialog(
         center.add(searchField, BorderLayout.NORTH)
         val holder = JPanel(BorderLayout()).apply { add(listPanel, BorderLayout.NORTH) }
         center.add(JBScrollPane(holder).apply {
-            preferredSize = JBUI.size(540, (servers.size * 36 + 20).coerceIn(80, 320))
+            // 按实际行高优先展示更多服务器和默认展开的映射，超出 480px 后再滚动。
+            val viewportHeight = (listPanel.preferredSize.height + JBUI.scale(16))
+                .coerceIn(JBUI.scale(160), JBUI.scale(480))
+            preferredSize = Dimension(JBUI.scale(720), viewportHeight)
+            verticalScrollBar.unitIncrement = JBUI.scale(24)
             border = JBUI.Borders.customLine(DeployXColors.border, 1)
         }, BorderLayout.CENTER)
         root.add(center, BorderLayout.CENTER)

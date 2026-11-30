@@ -14,6 +14,7 @@
     <li><b>🛡 rsync download enforced checksums:</b> pinned v0.1.3 URL + official SHA-256; unverified sources are never installed; zip-slip guard hardened; staged install keeps the old usable version on failure</li>
     <li><b>🛡 SSH host fingerprint trust chain:</b> ACCEPT_NEW (default) / STRICT / NO modes, per-server pinned SHA-256 fingerprints, persistent trust store, known_hosts import - enforced for both JSch and rsync, with MITM warnings on change</li>
     <li><b>🎨 Server editor layout:</b> shorter host-fingerprint and ProxyJump labels, format hints moved into placeholders/tooltips, and a wider form keep input fields readable instead of squeezed by long labels</li>
+    <li><b>🎨 Larger target-server picker:</b> the dialog is resizable and its wider list adapts to actual server rows and expanded mappings, showing more targets at once before scrolling</li>
     <li><b>🔍 Preflight service:</b> read-only checks (paths/permissions/disk/tools/archive/exclude rules/same-target locks/transfer mode) run before any write; blocking errors abort with zero server changes</li>
     <li><b>🔍 Deploy plan preview:</b> the deploy button gains a "preview" action showing the exact steps, backup source→destination, extract command, pre/post commands and file manifest - strictly zero-write</li>
     <li><b>🔍 Auto-compensation:</b> on unzip/post failure or cancel-after-upload, the server is restored from this deploy's backup (opt-in setting), with the outcome recorded in the deploy's history</li>
@@ -253,6 +254,7 @@
     <li><b>🛡 rsync 下载强制校验：</b>固定 v0.1.3 地址 + 官方 SHA-256；无哈希源拒绝安装；zip-slip 防护升级；先校验暂存再替换旧安装</li>
     <li><b>🛡 SSH 主机指纹信任链：</b>ACCEPT_NEW（默认）/ STRICT / NO 三模式 + 服务器固定 SHA-256 指纹 + 持久信任库 + known_hosts 导入；JSch 与 rsync 同策略，指纹变化给出 MITM 警告</li>
     <li><b>🎨 服务器编辑布局：</b>缩短主机指纹与 SSH 跳板等长标签，格式说明改为输入框占位文字和悬浮提示，并加宽表单，避免输入区域被标签挤窄</li>
+    <li><b>🎨 更大的目标服务器选择弹窗：</b>支持调整窗口大小，更宽的列表按实际服务器行高与展开映射自适应高度，多服务器时可一次查看更多目标，超出后再滚动</li>
     <li><b>🔍 统一预检服务：</b>写操作前只读检查（路径/权限/磁盘/工具/归档/排除规则/同目标锁/传输模式）；阻断错误直接终态化，服务器零改动</li>
     <li><b>🔍 部署预演：</b>部署按钮新增预演动作——展示步骤链、备份源→目的地、解压命令、前后置命令与文件清单，严格零写操作</li>
     <li><b>🔍 自动补偿：</b>解压/后置失败或上传后取消时（可选配置）立即用本次部署备份恢复服务器，结果写入部署历史</li>
